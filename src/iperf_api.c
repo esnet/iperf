@@ -54,6 +54,7 @@
 #include <sched.h>
 #include <setjmp.h>
 #include <math.h>
+#include <limits.h>
 
 #if defined(HAVE_CPUSET_SETAFFINITY)
 #include <sys/param.h>
@@ -2659,7 +2660,7 @@ get_parameters(struct iperf_test *test)
             }
         }
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "len", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
+            if (j_p->valueint < 0 || j_p->valueint > MAX_BLOCKSIZE) {
                 i_errno = IEBLOCKSIZE;
                 r = -1;
             } else {
@@ -2671,7 +2672,7 @@ get_parameters(struct iperf_test *test)
 	/* Always accept these fields to allow server to use GSO/GRO based on its own support */
         // Should be TrueObject
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
+            if (j_p->valueint < 0 || j_p->valueint > INT_MAX) {
                 i_errno = IERECVPARAMS;
                 r = -1;
             } else {
@@ -2679,7 +2680,7 @@ get_parameters(struct iperf_test *test)
             }
         }
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso_dg_size", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
+            if (j_p->valueint < 0 || j_p->valueint > INT_MAX) {
                 i_errno = IERECVPARAMS;
                 r = -1;
             } else {
@@ -2687,7 +2688,7 @@ get_parameters(struct iperf_test *test)
             }
         }
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso_bf_size", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
+            if (j_p->valueint < 0 || j_p->valueint > GSO_BF_MAX_SIZE) {
                 i_errno = IERECVPARAMS;
                 r = -1;
             } else {
@@ -2714,7 +2715,7 @@ get_parameters(struct iperf_test *test)
             }
         }
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gro_bf_size", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
+            if (j_p->valueint < 0 || j_p->valueint > GRO_BF_MAX_SIZE) {
                 i_errno = IERECVPARAMS;
                 r = -1;
             } else {
@@ -2738,7 +2739,7 @@ get_parameters(struct iperf_test *test)
             }
         }
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "pacing_timer", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
+            if (j_p->valueint < 0 || j_p->valueint > INT_MAX) {
                 i_errno = IERECVPARAMS;
                 r = -1;
             } else {
@@ -5079,9 +5080,9 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
 
     /* Initialize stream */
     if (test->repeating_payload)
-        fill_with_repeating_pattern(sp->buffer, test->settings->blksize);
+        fill_with_repeating_pattern(sp->buffer, size);
     else
-        ret = readentropy(sp->buffer, test->settings->blksize);
+        ret = readentropy(sp->buffer, size);
 
     if ((ret < 0) || (iperf_init_stream(sp, test) < 0)) {
         goto err_exit_close_diskfile;

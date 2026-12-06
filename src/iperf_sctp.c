@@ -114,7 +114,7 @@ iperf_sctp_accept(struct iperf_test * test)
 #if defined(HAVE_SCTP_H)
     int     s;
     signed char rbuf = ACCESS_DENIED;
-    char    cookie[COOKIE_SIZE];
+    char    cookie[COOKIE_SIZE] = {0};
     socklen_t len;
     struct sockaddr_storage addr;
 

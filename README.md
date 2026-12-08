@@ -1,3 +1,38 @@
+# SharpIperf
+
+SharpIperf is Asylum Software’s fork of [ESnet iPerf3](https://github.com/esnet/iperf). The managed .NET 8 library under [`managed/SharpIperf`](managed/SharpIperf) implements the iPerf3 TCP wire protocol in C#. It includes both a client for stock iPerf3 servers and a listener for stock iPerf3 clients. The library runs in-process without a native library or external executable.
+
+## Quick start
+
+Build the library with the .NET 8 SDK, then add a project reference to [SharpIperf.csproj](managed/SharpIperf/SharpIperf.csproj).
+
+```sh
+dotnet build managed/SharpIperf -c Release
+```
+
+| Run a test | C# API | Stock iPerf3 peer |
+| --- | --- | --- |
+| Connect to a server | `IperfClient.RunAsync(new IperfOptions("127.0.0.1"), cancellationToken)` | `iperf3 -s -B 127.0.0.1` |
+| Host a listener | `IperfServer.ListenAsync(new IPEndPoint(IPAddress.Loopback, 5201), cancellationToken)` | `iperf3 -c 127.0.0.1 -t 5` |
+
+Set `IperfOptions.Reverse = true` when constructing the managed client options or pass `-R` to a stock client to measure server-to-client throughput. The listener accepts one timed TCP test at a time and permits unauthenticated clients on its bind address. Current scope includes parallel streams, IPv4, and IPv6. UDP, iPerf2, simultaneous bidirectional mode, and authentication are outside the managed library’s current scope.
+
+See the [managed library guide](managed/README.md) for complete C# examples, cross-target commands, listener limits, and interoperability test commands.
+
+## Verification
+
+| Check | Verified coverage |
+| --- | --- |
+| Stock iPerf3 3.20 interoperability | Linux IPv4 and IPv6 loopback. Stock client against managed listener and managed client against stock server. Upload and reverse download with one and four streams per pairing. |
+| Release builds | Windows, Linux, macOS, and FreeBSD targets on x64 and Arm64. Runtime interoperability was exercised on Linux. |
+| Code quality | Roslyn analyzer and formatting checks, warnings treated as errors, and XML documentation for the public library API. |
+
+For managed-library issues, include the host OS, .NET version, stock iPerf3 version, test direction, stream count, and a reproduction command in the [SharpIperf issue tracker](https://github.com/AsylumSoftware/Sharp-iperf/issues). The repository [license and upstream notices](LICENSE) are included with the fork.
+
+---
+
+## Upstream iPerf3 documentation
+
 ![iperf3 logo](images/iperf3-logos-0413_6.png "iperf3 logo")
 
 iperf3:  A TCP, UDP, and SCTP network bandwidth measurement tool

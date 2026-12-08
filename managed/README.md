@@ -1,6 +1,6 @@
 # SharpIperf
 
-SharpIperf is a managed .NET 8 TCP, UDP, and Linux SCTP throughput client and listener that interoperate with stock iPerf3. It opens the control and data sockets directly from C# and uses the iPerf3 wire protocol. It requires no native library or external executable at runtime.
+SharpIperf provides a .NET 8 client and listener for stock iPerf3. TCP and UDP use .NET sockets. Linux SCTP uses the system C library to open a kernel SCTP socket, then uses .NET for socket I/O. Applications can use the library without installing the iPerf3 executable or libiperf.
 
 The client and listener support timed TCP and UDP tests over IPv4 and IPv6. TCP supports parallel streams, upload, reverse download, and simultaneous bidirectional testing. UDP supports one stream in either direction with a configurable target rate and datagram length. All transports support cancellation and optional RSA-OAEP credential authentication. The default port is 5201. iPerf2 is outside this library’s scope.
 
@@ -67,7 +67,7 @@ The listener serves one session at a time. Bind an explicit LAN address for remo
 
 | Capability | Managed API and scope |
 | --- | --- |
-| Live intervals | Set `Progress` and `ReportInterval` on `IperfOptions` or `IperfListenerOptions`. Each callback reports local upload/download deltas. For a UI, supply a `Progress<IperfInterval>` created on its synchronization context. |
+| Live intervals | Set `Progress` and `ReportInterval` on `IperfOptions` or `IperfListenerOptions`. Each callback reports local upload/download deltas. With TCP warm-up enabled, the first reporting period begins after warm-up ends. For a UI, supply a `Progress<IperfInterval>` created on its synchronization context. |
 | Fixed-size TCP | Set `TransferBytes` for single-stream upload or reverse download. This replaces the timed stopping condition. The sender and receiver still report independently. Stock peers use `-n`. |
 | Bandwidth limiting | Set `TcpBitsPerSecond` per sending stream or `UdpBitsPerSecond` for UDP. The managed sender paces traffic in userspace. |
 | TCP retransmissions | `IperfMeasurement.TcpRetransmissions` is populated for Linux managed senders and stock peers that report the value. An unavailable counter is null. |
@@ -75,7 +75,7 @@ The listener serves one session at a time. Bind an explicit LAN address for remo
 | Block and datagram sizes | Use `TcpBlockSize` up to 1 MiB or `UdpDatagramSize`. The UDP size includes the iPerf3 header. |
 | Warm-up omission | Set `OmitSeconds` for a timed TCP test. The transfer runs during warm-up and the measured interval excludes it. Stock peers use `-O`. |
 | Local binding | Set `LocalAddress` for client control and data sockets, or bind the listener to an explicit endpoint. `LocalInterface` binds by name on Linux, subject to OS permission. |
-| Timeouts | Set `ConnectTimeout` and `SessionTimeout`. The listener also exposes `FixedSizeTimeout` for fixed-size sessions without an explicit session deadline. |
+| Timeouts | Set `ConnectTimeout` and `SessionTimeout`. For fixed-size listener tests, an explicit session deadline covers negotiation, transfer, and result exchange. Without that deadline, `FixedSizeTimeout` limits the data-transfer phase. |
 | DSCP and traffic class | Set the six-bit `Dscp` codepoint. The IPv4 option uses the platform socket API. IPv4 and IPv6 were verified on Linux. |
 | TCP MSS | Set `TcpMaximumSegmentSize` to request Linux `TCP_MAXSEG` on the local socket and send the iPerf3 MSS option to the peer. |
 | Zero-copy TCP | Set `UseZeroCopy` on Linux, or use `-Z` with a stock client. Managed senders reuse a bounded temporary file for full blocks via `Socket.SendFileAsync`. A short final block uses the pooled managed buffer. Regular TCP transfers also reuse pooled buffers. |

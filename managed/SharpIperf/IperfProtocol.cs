@@ -37,6 +37,15 @@ internal static class IperfProtocol
     internal static ValueTask WriteStateAsync(NetworkStream control, State state, CancellationToken token) =>
         control.WriteAsync(new byte[] { (byte)state }, token);
 
+    internal static ValueTask WriteServerErrorAsync(NetworkStream control, int errorCode, CancellationToken token)
+    {
+        // The upstream client reads two network-order integers after SERVER_ERROR.
+        var error = new byte[9];
+        error[0] = (byte)State.ServerError;
+        BinaryPrimitives.WriteInt32BigEndian(error.AsSpan(1), errorCode);
+        return control.WriteAsync(error, token);
+    }
+
     internal static Task WriteResultsAsync(NetworkStream control, IperfMeasurement[] measurements, bool sender,
         CancellationToken token) =>
         WriteJsonAsync(control, new
@@ -50,9 +59,9 @@ internal static class IperfProtocol
                 id = StreamId(i),
                 bytes = measurement.Bytes,
                 retransmits = -1,
-                jitter = 0,
-                errors = 0,
-                packets = 0,
+                jitter = measurement.Udp?.Jitter.TotalSeconds ?? 0,
+                errors = measurement.Udp?.LostPackets ?? 0,
+                packets = measurement.Udp?.Packets ?? 0,
                 start_time = 0,
                 end_time = measurement.Duration.TotalSeconds
             })

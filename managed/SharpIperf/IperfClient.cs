@@ -7,7 +7,7 @@ using static SharpIperf.IperfProtocol;
 
 namespace SharpIperf;
 
-/// <summary>Connection and test settings for a TCP iPerf3 session.</summary>
+/// <summary>Connection and test settings for an iPerf3 session.</summary>
 /// <param name="Host">The server hostname or IPv4 or IPv6 address.</param>
 public sealed record IperfOptions(string Host)
 {
@@ -19,7 +19,23 @@ public sealed record IperfOptions(string Host)
     public int ParallelStreams { get; init; } = 1;
     /// <summary>Gets whether the server sends data to the client.</summary>
     public bool Reverse { get; init; }
+    /// <summary>Gets whether the client and server transmit simultaneously on separate streams.</summary>
+    public bool Bidirectional { get; init; }
+    /// <summary>Gets optional credentials and the public key for an authenticated iPerf3 listener.</summary>
+    public IperfClientAuthentication? Authentication { get; init; }
+    /// <summary>Gets whether the test uses UDP data traffic with a TCP control connection.</summary>
+    public bool Udp { get; init; }
+    /// <summary>Gets UDP target bits per second. The default is one megabit per second.</summary>
+    public long UdpBitsPerSecond { get; init; } = IperfUdp.DefaultRate;
+    /// <summary>Gets UDP payload length including the iPerf3 header. The default is 1200 bytes.</summary>
+    public int UdpDatagramSize { get; init; } = IperfUdp.DatagramSize;
 }
+
+/// <summary>Packet counters and interarrival jitter for a UDP stream.</summary>
+/// <param name="Packets">Packets sent, or the highest sequence observed by the receiver.</param>
+/// <param name="LostPackets">Missing sequence numbers detected by the receiver.</param>
+/// <param name="Jitter">The receiver's smoothed packet interarrival variation.</param>
+public sealed record IperfUdpStatistics(long Packets, long LostPackets, TimeSpan Jitter);
 
 /// <summary>Transfer counters measured by one endpoint.</summary>
 /// <param name="Bytes">The number of payload bytes transferred.</param>
@@ -28,25 +44,35 @@ public sealed record IperfMeasurement(long Bytes, TimeSpan Duration)
 {
     /// <summary>Gets the average throughput in bits per second.</summary>
     public double BitsPerSecond => Duration > TimeSpan.Zero ? Bytes * 8d / Duration.TotalSeconds : 0;
+    /// <summary>Gets packet and jitter counters for UDP measurements.</summary>
+    public IperfUdpStatistics? Udp { get; init; }
 }
 
 /// <summary>Sender and receiver measurements for one data stream.</summary>
 /// <param name="Id">The iPerf3 protocol stream identifier.</param>
 /// <param name="Sender">The measurement reported by the transmitting endpoint.</param>
 /// <param name="Receiver">The measurement reported by the receiving endpoint.</param>
-public sealed record IperfStreamResult(int Id, IperfMeasurement Sender, IperfMeasurement Receiver);
+public sealed record IperfStreamResult(int Id, IperfMeasurement Sender, IperfMeasurement Receiver)
+{
+    /// <summary>Gets whether this stream transmits from server to client.</summary>
+    public bool Reverse { get; init; }
+}
 /// <summary>The aggregate and per-stream results of a completed test.</summary>
 /// <param name="Reverse">Whether the server was the sender.</param>
-/// <param name="Sender">Total bytes and the longest measurement interval on the sending endpoint.</param>
-/// <param name="Receiver">Total bytes and the longest measurement interval on the receiving endpoint.</param>
+/// <param name="Sender">Total bytes and the longest measurement interval across the sending streams.</param>
+/// <param name="Receiver">Total bytes and the longest measurement interval across the receiving streams.</param>
 /// <param name="Streams">The individual stream results in connection order.</param>
 public sealed record IperfResult(bool Reverse, IperfMeasurement Sender, IperfMeasurement Receiver,
-    IReadOnlyList<IperfStreamResult> Streams);
+    IReadOnlyList<IperfStreamResult> Streams)
+{
+    /// <summary>Gets whether both directions were measured simultaneously.</summary>
+    public bool Bidirectional { get; init; }
+}
 
-/// <summary>Runs managed TCP throughput tests against iPerf3 servers.</summary>
+/// <summary>Runs managed TCP and UDP throughput tests against iPerf3 servers.</summary>
 public static class IperfClient
 {
-    /// <summary>Runs a timed TCP test and exchanges measurements with the server.</summary>
+    /// <summary>Runs a timed TCP or UDP test and exchanges measurements with the server.</summary>
     /// <param name="options">The server endpoint and test settings.</param>
     /// <param name="cancellationToken">A token that cancels the session and closes its sockets.</param>
     /// <returns>The aggregate and per-stream results reported by both endpoints.</returns>
@@ -64,6 +90,19 @@ public static class IperfClient
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.DurationSeconds, 3600);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ParallelStreams, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ParallelStreams, 128);
+
+        if (options.Reverse && options.Bidirectional)
+            throw new ArgumentException("Select reverse or bidirectional mode.", nameof(options));
+
+        if (options.Udp)
+        {
+            if (options.Bidirectional || options.ParallelStreams != 1)
+                throw new ArgumentException("UDP supports one stream in either direction.", nameof(options));
+            ArgumentOutOfRangeException.ThrowIfLessThan(options.UdpDatagramSize, 16);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(options.UdpDatagramSize, 65507);
+            ArgumentOutOfRangeException.ThrowIfLessThan(options.UdpBitsPerSecond, 1);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(options.UdpBitsPerSecond, IperfUdp.MaxRate);
+        }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(options.DurationSeconds + 30));
@@ -92,27 +131,49 @@ public static class IperfClient
         await ExpectAsync(control, State.Parameters, token).ConfigureAwait(false);
         var parameters = new Dictionary<string, object>
         {
-            ["tcp"] = true,
+            [options.Udp ? "udp" : "tcp"] = true,
             ["time"] = options.DurationSeconds,
             ["parallel"] = options.ParallelStreams,
-            ["len"] = DefaultBlockSize
+            ["len"] = options.Udp ? options.UdpDatagramSize : DefaultBlockSize
         };
         // iPerf3 enables reverse mode when the key is present.
         if (options.Reverse)
             parameters["reverse"] = true;
 
+        if (options.Udp)
+        {
+            parameters["bandwidth"] = options.UdpBitsPerSecond;
+            parameters["udp_counters_64bit"] = 1;
+        }
+
+        if (options.Bidirectional)
+            parameters["bidirectional"] = true;
+        if (options.Authentication is { } auth)
+            parameters["authtoken"] = IperfAuthentication.CreateToken(auth);
+
         await WriteJsonAsync(control, parameters, token).ConfigureAwait(false);
         await ExpectAsync(control, State.CreateStreams, token).ConfigureAwait(false);
 
-        var clients = new List<TcpClient>(options.ParallelStreams);
+        int streamCount = options.ParallelStreams * (options.Bidirectional ? 2 : 1);
+        var clients = new List<Socket>(streamCount);
         try
         {
-            for (int i = 0; i < options.ParallelStreams; i++)
+            for (int i = 0; i < streamCount; i++)
             {
-                var client = new TcpClient(address.AddressFamily);
-                clients.Add(client);
-                await client.ConnectAsync(address, endpoint.Port, token).ConfigureAwait(false);
-                await client.GetStream().WriteAsync(cookie, token).ConfigureAwait(false);
+                var socket = new Socket(address.AddressFamily,
+                    options.Udp ? SocketType.Dgram : SocketType.Stream,
+                    options.Udp ? ProtocolType.Udp : ProtocolType.Tcp);
+                clients.Add(socket);
+                if (options.Udp)
+                {
+                    await IperfUdp.ConnectAsync(socket, new IPEndPoint(address, endpoint.Port), token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await socket.ConnectAsync(address, endpoint.Port, token).ConfigureAwait(false);
+                    using var stream = new NetworkStream(socket);
+                    await stream.WriteAsync(cookie, token).ConfigureAwait(false);
+                }
             }
 
             await ExpectAsync(control, State.Start, token).ConfigureAwait(false);
@@ -122,7 +183,7 @@ public static class IperfClient
             await WriteResultsAsync(control, local, !options.Reverse, token).ConfigureAwait(false);
 
             using var remoteJson = await ReadJsonAsync(control, token).ConfigureAwait(false);
-            var result = ReadResult(remoteJson.RootElement, local, options.Reverse);
+            var result = ReadResult(remoteJson.RootElement, local, options);
             await ExpectAsync(control, State.DisplayResults, token).ConfigureAwait(false);
             await WriteStateAsync(control, State.Done, token).ConfigureAwait(false);
             // The peer closes the control connection once it has consumed IPERF_DONE.
@@ -163,14 +224,19 @@ public static class IperfClient
         }
     }
 
-    private static async Task<IperfMeasurement[]> MeasureAsync(NetworkStream control, List<TcpClient> clients,
+    private static async Task<IperfMeasurement[]> MeasureAsync(NetworkStream control, List<Socket> clients,
         IperfOptions options, CancellationToken token)
     {
         using var transfer = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var receive = CancellationTokenSource.CreateLinkedTokenSource(token);
         var start = Stopwatch.GetTimestamp();
         var duration = Task.Delay(TimeSpan.FromSeconds(options.DurationSeconds), token);
-        var transfers = clients.Select(client =>
-            TransferAsync(client.Client, options.Reverse, start, DefaultBlockSize, transfer.Token)).ToArray();
+        var transfers = clients.Select((client, i) =>
+            options.Udp
+                ? IperfUdp.TransferAsync(client, options.Reverse, start, options.UdpDatagramSize,
+                    options.UdpBitsPerSecond, true, options.Reverse ? receive.Token : transfer.Token)
+                : TransferAsync(client, IsReverse(options, i), start, DefaultBlockSize,
+                    IsReverse(options, i) ? receive.Token : transfer.Token)).ToArray();
         try
         {
             var ended = await Task.WhenAny(transfers.Cast<Task>().Append(duration)).ConfigureAwait(false);
@@ -182,18 +248,19 @@ public static class IperfClient
             }
 
             await duration.ConfigureAwait(false);
-            if (!options.Reverse)
-                transfer.Cancel();
+            transfer.Cancel();
 
             await WriteStateAsync(control, State.End, token).ConfigureAwait(false);
             await ExpectAsync(control, State.ExchangeResults, token).ConfigureAwait(false);
+            if (options.Udp)
+                receive.Cancel();
             // Stock iPerf3 closes its data sockets at TEST_END. Drain queued reverse payload to EOF.
-            if (options.Reverse)
-                await Task.WhenAll(transfers).ConfigureAwait(false);
+            await Task.WhenAll(transfers).ConfigureAwait(false);
         }
         finally
         {
             transfer.Cancel();
+            receive.Cancel();
             // Observe all transfers before disposing their sockets.
             await Task.WhenAll(transfers).ConfigureAwait(false);
         }
@@ -201,7 +268,7 @@ public static class IperfClient
         return await Task.WhenAll(transfers).ConfigureAwait(false);
     }
 
-    private static IperfResult ReadResult(JsonElement json, IperfMeasurement[] local, bool reverse)
+    private static IperfResult ReadResult(JsonElement json, IperfMeasurement[] local, IperfOptions options)
     {
         var remote = new Dictionary<int, IperfMeasurement>();
         try
@@ -212,7 +279,10 @@ public static class IperfClient
                 long bytes = stream.GetProperty("bytes").GetInt64();
                 double seconds = stream.GetProperty("end_time").GetDouble() - stream.GetProperty("start_time").GetDouble();
                 if (bytes < 0 || !double.IsFinite(seconds) || seconds < 0 || seconds > 7200 ||
-                    !remote.TryAdd(id, new IperfMeasurement(bytes, TimeSpan.FromSeconds(seconds))))
+                    !remote.TryAdd(id, new IperfMeasurement(bytes, TimeSpan.FromSeconds(seconds))
+                    {
+                        Udp = options.Udp ? ReadUdpStatistics(stream) : null
+                    }))
                     throw new IOException("The iPerf3 server returned invalid stream measurements.");
             }
         }
@@ -231,17 +301,34 @@ public static class IperfClient
             if (!remote.TryGetValue(id, out var peer))
                 throw new IOException($"The iPerf3 server omitted stream {id}.");
 
+            bool reverse = IsReverse(options, i);
             streams.Add(reverse
-                ? new IperfStreamResult(id, peer, local[i])
+                ? new IperfStreamResult(id, peer, local[i]) { Reverse = true }
                 : new IperfStreamResult(id, local[i], peer));
         }
 
-        return new IperfResult(reverse, Aggregate(streams.Select(s => s.Sender)),
-            Aggregate(streams.Select(s => s.Receiver)), streams.AsReadOnly());
+        return new IperfResult(options.Reverse, Aggregate(streams.Select(s => s.Sender)),
+            Aggregate(streams.Select(s => s.Receiver)), streams.AsReadOnly())
+        { Bidirectional = options.Bidirectional };
     }
+
+    private static IperfUdpStatistics ReadUdpStatistics(JsonElement stream)
+    {
+        long packets = stream.GetProperty("packets").GetInt64();
+        long lost = stream.GetProperty("errors").GetInt64();
+        double jitter = stream.GetProperty("jitter").GetDouble();
+        if (packets < 0 || lost < 0 || lost > packets || !double.IsFinite(jitter) || jitter < 0 || jitter > 7200)
+            throw new IOException("The iPerf3 server returned invalid UDP counters.");
+
+        return new IperfUdpStatistics(packets, lost, TimeSpan.FromSeconds(jitter));
+    }
+
+    private static bool IsReverse(IperfOptions options, int index) =>
+        options.Reverse || (options.Bidirectional && index >= options.ParallelStreams);
 
     private static IperfMeasurement Aggregate(IEnumerable<IperfMeasurement> measurements)
     {
+        IperfUdpStatistics? udp = null;
         long bytes = 0;
         var duration = TimeSpan.Zero;
         foreach (var measurement in measurements)
@@ -249,11 +336,12 @@ public static class IperfClient
             if (measurement.Bytes > long.MaxValue - bytes)
                 throw new IOException("The iPerf3 stream byte counts exceed the supported range.");
             bytes += measurement.Bytes;
+            udp ??= measurement.Udp;
             if (measurement.Duration > duration)
                 duration = measurement.Duration;
         }
 
-        return new IperfMeasurement(bytes, duration);
+        return new IperfMeasurement(bytes, duration) { Udp = udp };
     }
 
 }

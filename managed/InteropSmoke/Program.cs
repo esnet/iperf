@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using SharpIperf;
 
@@ -8,11 +10,25 @@ if (args.Length is < 2 or > 3 || !int.TryParse(args[1], out int port))
 
 if (args.Length == 3)
 {
-    await TestManagedListenerAsync(IPAddress.Parse(args[0]), port, args[2]);
+    var address = IPAddress.Parse(args[0]);
+    await TestManagedListenerAsync(address, port, args[2]);
+    await TestAuthenticatedListenerAsync(address, port, args[2]);
     return;
 }
 
+string? publicKeyPath = Environment.GetEnvironmentVariable("SHARPI_PERF_AUTH_PUBLIC_KEY");
 var options = new IperfOptions(args[0]) { Port = port, DurationSeconds = 1 };
+if (publicKeyPath is not null)
+{
+    string publicKey = await File.ReadAllTextAsync(publicKeyPath);
+    await ExpectAuthFailureAsync(options);
+    await ExpectAuthFailureAsync(options with
+    {
+        Authentication = new IperfClientAuthentication("qa", "incorrect", publicKey)
+    });
+    options = options with { Authentication = new IperfClientAuthentication("qa", "local-fixture", publicKey) };
+    Console.WriteLine("Stock listener rejected missing and incorrect credentials.");
+}
 foreach (bool reverse in new[] { false, true })
 {
     foreach (int streamCount in new[] { 1, 4 })
@@ -28,6 +44,35 @@ foreach (bool reverse in new[] { false, true })
         Console.WriteLine($"{(reverse ? "Reverse" : "Forward")}, {streamCount} stream(s): " +
             $"{result.Receiver.BitsPerSecond / 1e9:F3} Gbit/s received");
     }
+}
+
+var simultaneous = await IperfClient.RunAsync(options with { Bidirectional = true, ParallelStreams = 2 });
+if (!simultaneous.Bidirectional || simultaneous.Streams.Count != 4 ||
+    simultaneous.Streams.Count(stream => stream.Reverse) != 2 ||
+    simultaneous.Streams.Any(stream => stream.Receiver.BitsPerSecond <= 0))
+    throw new InvalidOperationException("The TCP bidirectional test did not report both directions.");
+Console.WriteLine("TCP bidirectional verified.");
+
+foreach (bool reverse in new[] { false, true })
+{
+    var udp = await IperfClient.RunAsync(options with { Udp = true, Reverse = reverse, UdpBitsPerSecond = 2_000_000 });
+    if (udp.Sender.Udp is not { Packets: > 0 } || udp.Receiver.Udp is not { Packets: > 0 } ||
+        udp.Receiver.BitsPerSecond is < 1_000_000 or > 3_000_000)
+        throw new InvalidOperationException("The managed UDP test returned unexpected packet counters or throughput.");
+    Console.WriteLine($"UDP {(reverse ? "reverse" : "forward")} verified.");
+}
+
+static async Task ExpectAuthFailureAsync(IperfOptions options)
+{
+    try
+    {
+        await IperfClient.RunAsync(options);
+    }
+    catch (IOException exception) when (exception.Message.Contains("server error 142", StringComparison.Ordinal))
+    {
+        return;
+    }
+    throw new InvalidOperationException("Expected the stock listener to reject authentication.");
 }
 
 using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
@@ -60,9 +105,9 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
             await server;
 
         // Verify a rejected test leaves the listener available for the next valid client.
-        using var rejected = await RunStockClientAsync(executable, address, port, ["-u"], expectSuccess: false, deadline.Token);
+        using var rejected = await RunStockClientAsync(executable, address, port, ["-u", "-P", "2"], expectSuccess: false, deadline.Token);
         if (!rejected.RootElement.TryGetProperty("error", out _))
-            throw new InvalidOperationException("Stock iPerf3 did not report a protocol error for UDP.");
+            throw new InvalidOperationException("Stock iPerf3 did not report a protocol error for unsupported parallel UDP.");
 
         foreach (bool reverse in new[] { false, true })
         {
@@ -88,6 +133,25 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
                     $"{streamCount} stream(s): {receiver.GetProperty("bits_per_second").GetDouble() / 1e9:F3} Gbit/s received");
             }
         }
+
+        using var bidir = await RunStockClientAsync(executable, address, port, ["--bidir", "-P", "2"],
+            expectSuccess: true, deadline.Token);
+        var summaries = bidir.RootElement.GetProperty("end");
+        if (summaries.GetProperty("sum_received").GetProperty("bits_per_second").GetDouble() <= 0 ||
+            summaries.GetProperty("sum_received_bidir_reverse").GetProperty("bits_per_second").GetDouble() <= 0)
+            throw new InvalidOperationException("Stock iPerf3 did not report both TCP directions.");
+        Console.WriteLine("Stock client TCP bidirectional verified.");
+
+        foreach (bool reverse in new[] { false, true })
+        {
+            string[] options = reverse ? ["-u", "-b", "2M", "-R"] : ["-u", "-b", "2M"];
+            using var udp = await RunStockClientAsync(executable, address, port, options, expectSuccess: true, deadline.Token);
+            var udpResult = udp.RootElement.GetProperty("end").GetProperty("sum_received");
+            if (udpResult.GetProperty("packets").GetInt64() <= 0 ||
+                udpResult.GetProperty("bits_per_second").GetDouble() is < 1_000_000 or > 3_000_000)
+                throw new InvalidOperationException($"Stock UDP counters or throughput were inconsistent. {udpResult}");
+            Console.WriteLine($"Stock client UDP {(reverse ? "reverse" : "forward")} verified.");
+        }
     }
     finally
     {
@@ -96,8 +160,42 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
     }
 }
 
+static async Task TestAuthenticatedListenerAsync(IPAddress address, int port, string executable)
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    using var rsa = RSA.Create(2048);
+    string publicKey = Path.GetTempFileName();
+    await File.WriteAllTextAsync(publicKey, rsa.ExportSubjectPublicKeyInfoPem(), deadline.Token);
+    var users = new Dictionary<string, string>
+    {
+        ["qa"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("{qa}local-fixture")))
+    };
+    var policy = new IperfServerAuthentication(rsa.ExportPkcs8PrivateKeyPem(), users);
+    var server = IperfServer.ListenAsync(new IPEndPoint(address, port), policy, deadline.Token);
+    try
+    {
+        if (server.IsCompleted)
+            await server;
+
+        string[] auth = ["--username", "qa", "--rsa-public-key-path", publicKey];
+        using var missing = await RunStockClientAsync(executable, address, port, [], false, deadline.Token);
+        using var rejected = await RunStockClientAsync(executable, address, port, auth, false, deadline.Token, "incorrect");
+        using var accepted = await RunStockClientAsync(executable, address, port, auth, true, deadline.Token, "local-fixture");
+        if (accepted.RootElement.GetProperty("end").GetProperty("sum_received").GetProperty("bytes").GetInt64() <= 0)
+            throw new InvalidOperationException("The authenticated stock client transferred no data.");
+        Console.WriteLine("Managed listener authentication accepted valid credentials and rejected missing or wrong credentials.");
+    }
+    finally
+    {
+        deadline.Cancel();
+        await server;
+        File.Delete(publicKey);
+    }
+}
+
+
 static async Task<JsonDocument> RunStockClientAsync(string executable, IPAddress address, int port,
-    IEnumerable<string> options, bool expectSuccess, CancellationToken token)
+    IEnumerable<string> options, bool expectSuccess, CancellationToken token, string? password = null)
 {
     var start = new ProcessStartInfo(executable)
     {
@@ -109,6 +207,9 @@ static async Task<JsonDocument> RunStockClientAsync(string executable, IPAddress
         port.ToString(System.Globalization.CultureInfo.InvariantCulture), "-t", "1", "-J" };
     foreach (string argument in arguments.Concat(options))
         start.ArgumentList.Add(argument);
+
+    if (password is not null)
+        start.Environment["IPERF3_PASSWORD"] = password;
 
     using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start stock iPerf3.");
     var output = process.StandardOutput.ReadToEndAsync(token);

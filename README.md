@@ -17,13 +17,13 @@ dotnet build managed/SharpIperf -c Release
 
 Set `Reverse = true` on the managed client options or pass `-R` to a stock client for download. Use `Bidirectional = true` or `--bidir` for simultaneous TCP upload and download. Use `Udp = true` or `-u` for UDP. The listener accepts one session at a time and supports optional RSA-OAEP credential authentication. UDP supports one stream in either direction. TCP supports parallel streams in each direction. Both transports work over IPv4 and IPv6.
 
-See the [managed library guide](managed/README.md) for complete C# examples, cross-target commands, listener limits, and interoperability test commands.
+The library also offers live intervals, fixed-size TCP tests, pacing, configurable socket buffers and block sizes, TCP warm-up omission, local binding, and connection and session deadlines. Linux adds TCP retransmit counters, interface-name binding, IPv6 traffic class, MSS, and a file-backed zero-copy send path. See the [managed library guide](managed/README.md) for platform details, examples, and QA commands. SCTP support is pending.
 
 ## Verification
 
 | Check | Verified coverage |
 | --- | --- |
-| Stock iPerf3 3.20 interoperability | Linux IPv4 and IPv6 loopback. Stock client against managed listener and managed client against stock server. TCP upload and reverse download with one and four streams, simultaneous TCP in both directions, and single-stream UDP upload and reverse download. Authentication accepted valid credentials and rejected missing and incorrect credentials. |
+| Stock iPerf3 3.20 interoperability | Linux IPv4 and IPv6 loopback. Stock client against managed listener and managed client against stock server. TCP upload and reverse download with one and four streams, simultaneous TCP in both directions, and single-stream UDP upload and reverse download. Authentication accepted valid credentials and rejected missing and incorrect credentials. Advanced QA also covered fixed-size TCP, pacing, warm-up, intervals, socket tuning, Linux zero-copy transfers, and deadlines. |
 | Release builds | Windows, Linux, macOS, and FreeBSD targets on x64 and Arm64. Runtime interoperability was exercised on Linux. |
 | Code quality | Roslyn analyzer and formatting checks, warnings treated as errors, and XML documentation for the public library API. |
 

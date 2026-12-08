@@ -29,6 +29,38 @@ public sealed record IperfOptions(string Host)
     public long UdpBitsPerSecond { get; init; } = IperfUdp.DefaultRate;
     /// <summary>Gets UDP payload length including the iPerf3 header. The default is 1200 bytes.</summary>
     public int UdpDatagramSize { get; init; } = IperfUdp.DatagramSize;
+    /// <summary>Gets the exact payload target for a single-stream TCP test when set.</summary>
+    public long? TransferBytes { get; init; }
+    /// <summary>Gets the target TCP bit rate per sending stream. Zero leaves TCP unpaced.</summary>
+    public long TcpBitsPerSecond { get; init; }
+    /// <summary>Gets the TCP transfer block length in bytes.</summary>
+    public int TcpBlockSize { get; init; } = DefaultBlockSize;
+    /// <summary>Gets the send socket buffer requested on the local data sockets. Zero uses the OS default.</summary>
+    public int SendBufferSize { get; init; }
+    /// <summary>Gets the receive socket buffer requested on the local data sockets. Zero uses the OS default.</summary>
+    public int ReceiveBufferSize { get; init; }
+    /// <summary>Gets the iPerf3 symmetric socket buffer request. Zero leaves peer buffers unchanged.</summary>
+    public int SocketWindowBytes { get; init; }
+    /// <summary>Gets whole seconds of TCP warm-up excluded from reporting.</summary>
+    public int OmitSeconds { get; init; }
+    /// <summary>Gets the local address used for the control and data connections.</summary>
+    public IPAddress? LocalAddress { get; init; }
+    /// <summary>Gets the Linux interface name used for the control and data connections.</summary>
+    public string? LocalInterface { get; init; }
+    /// <summary>Gets the maximum time allowed for negotiation and opening data sockets.</summary>
+    public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(15);
+    /// <summary>Gets an optional deadline for the entire session, including negotiation.</summary>
+    public TimeSpan? SessionTimeout { get; init; }
+    /// <summary>Gets the DSCP codepoint from 0 to 63 for data sockets.</summary>
+    public int? Dscp { get; init; }
+    /// <summary>Gets the TCP MSS requested on local Linux data sockets and from the peer.</summary>
+    public int? TcpMaximumSegmentSize { get; init; }
+    /// <summary>Gets whether full TCP blocks use a reusable file and Linux sendfile.</summary>
+    public bool UseZeroCopy { get; init; }
+    /// <summary>Gets the observer for periodic locally measured transfer intervals.</summary>
+    public IProgress<IperfInterval>? Progress { get; init; }
+    /// <summary>Gets the period between live interval reports.</summary>
+    public TimeSpan ReportInterval { get; init; } = TimeSpan.FromSeconds(1);
 }
 
 /// <summary>Packet counters and interarrival jitter for a UDP stream.</summary>
@@ -46,6 +78,8 @@ public sealed record IperfMeasurement(long Bytes, TimeSpan Duration)
     public double BitsPerSecond => Duration > TimeSpan.Zero ? Bytes * 8d / Duration.TotalSeconds : 0;
     /// <summary>Gets packet and jitter counters for UDP measurements.</summary>
     public IperfUdpStatistics? Udp { get; init; }
+    /// <summary>Gets TCP retransmissions when the sending endpoint supplied a counter.</summary>
+    public long? TcpRetransmissions { get; init; }
 }
 
 /// <summary>Sender and receiver measurements for one data stream.</summary>
@@ -78,7 +112,7 @@ public static class IperfClient
     /// <returns>The aggregate and per-stream results reported by both endpoints.</returns>
     /// <exception cref="IOException">The connection closed or the server rejected or violated the protocol.</exception>
     /// <exception cref="SocketException">A socket connection could not be established.</exception>
-    /// <exception cref="TimeoutException">The session exceeded the requested duration plus 30 seconds.</exception>
+    /// <exception cref="TimeoutException">Connection setup or the configured session deadline expired.</exception>
     /// <exception cref="OperationCanceledException">The caller canceled the session.</exception>
     public static async Task<IperfResult> RunAsync(IperfOptions options, CancellationToken cancellationToken = default)
     {
@@ -104,8 +138,10 @@ public static class IperfClient
             ArgumentOutOfRangeException.ThrowIfGreaterThan(options.UdpBitsPerSecond, IperfUdp.MaxRate);
         }
 
+        ValidateTransferOptions(options);
+
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(options.DurationSeconds + 30));
+        deadline.CancelAfter(options.SessionTimeout ?? TimeSpan.FromSeconds(options.DurationSeconds + options.OmitSeconds + 30));
         try
         {
             return await RunSessionAsync(options, deadline.Token).ConfigureAwait(false);
@@ -116,25 +152,72 @@ public static class IperfClient
         }
     }
 
+    private static void ValidateTransferOptions(IperfOptions options)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.TcpBlockSize, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.TcpBlockSize, IperfSocketOptions.MaxTcpBlockSize);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.TcpBitsPerSecond);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.TcpBitsPerSecond, IperfSocketOptions.MaxExactJsonInteger);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.OmitSeconds);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.OmitSeconds, 60);
+        if (options.SendBufferSize is < 0 or > IperfSocketOptions.MaxBufferSize ||
+            options.ReceiveBufferSize is < 0 or > IperfSocketOptions.MaxBufferSize ||
+            options.SocketWindowBytes is < 0 or > IperfSocketOptions.MaxBufferSize)
+            throw new ArgumentOutOfRangeException(nameof(options), "Socket buffer requests must be between zero and 16 MiB.");
+        if (options.Dscp is < 0 or > 63 || options.TcpMaximumSegmentSize is < 1 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(options), "DSCP or TCP MSS is outside its valid range.");
+        if (options.ConnectTimeout <= TimeSpan.Zero || options.ConnectTimeout > TimeSpan.FromHours(1) ||
+            (options.SessionTimeout is { } session && (session <= TimeSpan.Zero || session > TimeSpan.FromHours(24))) ||
+            options.ReportInterval < TimeSpan.FromMilliseconds(50) || options.ReportInterval > TimeSpan.FromHours(1))
+            throw new ArgumentOutOfRangeException(nameof(options), "Invalid timeout or report interval.");
+        if (options.LocalInterface is { } name && (name.Length == 0 || name.Contains(' ')))
+            throw new ArgumentException("Specify a nonempty interface name without null characters.", nameof(options));
+        if (options.TransferBytes is { } size && (size is <= 0 or > IperfSocketOptions.MaxExactJsonInteger ||
+            options.ParallelStreams != 1 || options.Bidirectional || options.OmitSeconds != 0))
+            throw new ArgumentException("Fixed-size tests require one direction, one stream, and no warm-up.", nameof(options));
+        if (options.Udp && (options.TransferBytes.HasValue || options.OmitSeconds != 0 ||
+            options.TcpMaximumSegmentSize.HasValue || options.TcpBitsPerSecond != 0 || options.UseZeroCopy))
+            throw new ArgumentException("Fixed size, warm-up, TCP MSS, TCP limiting, and zero-copy are TCP options.", nameof(options));
+        if (options.UseZeroCopy && !OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Zero-copy TCP sending is currently supported on Linux.");
+    }
+
     private static async Task<IperfResult> RunSessionAsync(IperfOptions options, CancellationToken token)
     {
+        using var setup = CancellationTokenSource.CreateLinkedTokenSource(token);
+        setup.CancelAfter(options.ConnectTimeout);
+        try
+        {
+            return await RunSessionCoreAsync(options, setup, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception) when (!token.IsCancellationRequested && setup.IsCancellationRequested)
+        {
+            throw new TimeoutException("The iPerf3 connection setup timed out.", exception);
+        }
+    }
+
+    private static async Task<IperfResult> RunSessionCoreAsync(IperfOptions options, CancellationTokenSource setup, CancellationToken token)
+    {
+        var connectToken = setup.Token;
+        using var payload = options.UseZeroCopy && !options.Reverse
+            ? await IperfFilePayload.CreateAsync(options.TcpBlockSize, connectToken).ConfigureAwait(false) : null;
         // The control socket and each data socket share a 37-byte, null-terminated cookie.
         var cookie = Encoding.ASCII.GetBytes(Guid.NewGuid().ToString("D") + "\0");
-        using var controlClient = await ConnectControlAsync(options, token).ConfigureAwait(false);
+        using var controlClient = await ConnectControlAsync(options, connectToken).ConfigureAwait(false);
         controlClient.NoDelay = true;
         // Keep every data socket on the address selected by the control connection.
         var endpoint = (IPEndPoint)controlClient.Client.RemoteEndPoint!;
         var address = endpoint.Address.IsIPv4MappedToIPv6 ? endpoint.Address.MapToIPv4() : endpoint.Address;
         using var control = controlClient.GetStream();
 
-        await control.WriteAsync(cookie, token).ConfigureAwait(false);
-        await ExpectAsync(control, State.Parameters, token).ConfigureAwait(false);
+        await control.WriteAsync(cookie, connectToken).ConfigureAwait(false);
+        await ExpectAsync(control, State.Parameters, connectToken).ConfigureAwait(false);
         var parameters = new Dictionary<string, object>
         {
             [options.Udp ? "udp" : "tcp"] = true,
-            ["time"] = options.DurationSeconds,
+            ["time"] = options.TransferBytes.HasValue ? 0 : options.DurationSeconds,
             ["parallel"] = options.ParallelStreams,
-            ["len"] = options.Udp ? options.UdpDatagramSize : DefaultBlockSize
+            ["len"] = options.Udp ? options.UdpDatagramSize : options.TcpBlockSize
         };
         // iPerf3 enables reverse mode when the key is present.
         if (options.Reverse)
@@ -146,13 +229,28 @@ public static class IperfClient
             parameters["udp_counters_64bit"] = 1;
         }
 
+        if (options.TransferBytes is { } bytes)
+            parameters["num"] = bytes;
+        if (options.OmitSeconds > 0)
+            parameters["omit"] = options.OmitSeconds;
+        if (options.SocketWindowBytes > 0)
+            parameters["window"] = options.SocketWindowBytes;
+        if (options.TcpMaximumSegmentSize is { } segmentSize)
+            parameters["MSS"] = segmentSize;
+        if (options.Dscp is { } dscp)
+            parameters["TOS"] = dscp << 2;
+        if (!options.Udp && options.TcpBitsPerSecond > 0)
+            parameters["bandwidth"] = options.TcpBitsPerSecond;
+
+        if (options.UseZeroCopy)
+            parameters["zerocopy"] = 1;
         if (options.Bidirectional)
             parameters["bidirectional"] = true;
         if (options.Authentication is { } auth)
             parameters["authtoken"] = IperfAuthentication.CreateToken(auth);
 
-        await WriteJsonAsync(control, parameters, token).ConfigureAwait(false);
-        await ExpectAsync(control, State.CreateStreams, token).ConfigureAwait(false);
+        await WriteJsonAsync(control, parameters, connectToken).ConfigureAwait(false);
+        await ExpectAsync(control, State.CreateStreams, connectToken).ConfigureAwait(false);
 
         int streamCount = options.ParallelStreams * (options.Bidirectional ? 2 : 1);
         var clients = new List<Socket>(streamCount);
@@ -164,21 +262,29 @@ public static class IperfClient
                     options.Udp ? SocketType.Dgram : SocketType.Stream,
                     options.Udp ? ProtocolType.Udp : ProtocolType.Tcp);
                 clients.Add(socket);
+                IperfSocketOptions.Bind(socket, options.LocalAddress, options.LocalInterface);
+                IperfSocketOptions.Configure(socket,
+                    options.SendBufferSize > 0 ? options.SendBufferSize : options.SocketWindowBytes,
+                    options.ReceiveBufferSize > 0 ? options.ReceiveBufferSize : options.SocketWindowBytes,
+                    options.Dscp << 2);
+                if (options.TcpMaximumSegmentSize is { } mss)
+                    IperfSocketOptions.SetMss(socket, mss);
                 if (options.Udp)
                 {
-                    await IperfUdp.ConnectAsync(socket, new IPEndPoint(address, endpoint.Port), token).ConfigureAwait(false);
+                    await IperfUdp.ConnectAsync(socket, new IPEndPoint(address, endpoint.Port), connectToken).ConfigureAwait(false);
                 }
                 else
                 {
-                    await socket.ConnectAsync(address, endpoint.Port, token).ConfigureAwait(false);
+                    await socket.ConnectAsync(address, endpoint.Port, connectToken).ConfigureAwait(false);
                     using var stream = new NetworkStream(socket);
-                    await stream.WriteAsync(cookie, token).ConfigureAwait(false);
+                    await stream.WriteAsync(cookie, connectToken).ConfigureAwait(false);
                 }
             }
 
-            await ExpectAsync(control, State.Start, token).ConfigureAwait(false);
-            await ExpectAsync(control, State.Running, token).ConfigureAwait(false);
-            var local = await MeasureAsync(control, clients, options, token).ConfigureAwait(false);
+            await ExpectAsync(control, State.Start, connectToken).ConfigureAwait(false);
+            await ExpectAsync(control, State.Running, connectToken).ConfigureAwait(false);
+            setup.CancelAfter(Timeout.InfiniteTimeSpan);
+            var local = await MeasureAsync(control, clients, options, payload, token).ConfigureAwait(false);
 
             await WriteResultsAsync(control, local, !options.Reverse, token).ConfigureAwait(false);
 
@@ -203,9 +309,10 @@ public static class IperfClient
     {
         for (int attempt = 0; ; attempt++)
         {
-            var client = new TcpClient();
+            var client = options.LocalAddress is { } address ? new TcpClient(address.AddressFamily) : new TcpClient();
             try
             {
+                IperfSocketOptions.Bind(client.Client, options.LocalAddress, options.LocalInterface);
                 await client.ConnectAsync(options.Host, options.Port, token).ConfigureAwait(false);
                 return client;
             }
@@ -225,29 +332,39 @@ public static class IperfClient
     }
 
     private static async Task<IperfMeasurement[]> MeasureAsync(NetworkStream control, List<Socket> clients,
-        IperfOptions options, CancellationToken token)
+        IperfOptions options, IperfFilePayload? payload, CancellationToken token)
     {
         using var transfer = CancellationTokenSource.CreateLinkedTokenSource(token);
         using var receive = CancellationTokenSource.CreateLinkedTokenSource(token);
         var start = Stopwatch.GetTimestamp();
-        var duration = Task.Delay(TimeSpan.FromSeconds(options.DurationSeconds), token);
+        var warmup = TimeSpan.FromSeconds(options.OmitSeconds);
+        var duration = Task.Delay(options.TransferBytes.HasValue ? Timeout.InfiniteTimeSpan :
+            TimeSpan.FromSeconds(options.DurationSeconds) + warmup, transfer.Token);
+        var counters = clients.Select(_ => new TransferCounter()).ToArray();
+        using var reports = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var reporting = TransferCounter.ReportAsync(options.Progress, options.ReportInterval, warmup, start,
+            counters, i => IsReverse(options, i), reports.Token);
         var transfers = clients.Select((client, i) =>
             options.Udp
                 ? IperfUdp.TransferAsync(client, options.Reverse, start, options.UdpDatagramSize,
-                    options.UdpBitsPerSecond, true, options.Reverse ? receive.Token : transfer.Token)
-                : TransferAsync(client, IsReverse(options, i), start, DefaultBlockSize,
-                    IsReverse(options, i) ? receive.Token : transfer.Token)).ToArray();
+                    options.UdpBitsPerSecond, true, options.Reverse ? receive.Token : transfer.Token, counters[i])
+                : TransferAsync(client, IsReverse(options, i), start, options.TcpBlockSize,
+                    IsReverse(options, i) ? receive.Token : transfer.Token, options.TcpBitsPerSecond,
+                    options.TransferBytes, warmup, counters[i], payload)).ToArray();
         try
         {
             var ended = await Task.WhenAny(transfers.Cast<Task>().Append(duration)).ConfigureAwait(false);
             if (ended != duration)
             {
-                await ended.ConfigureAwait(false);
+                var completed = await ((Task<IperfMeasurement>)ended).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                throw new IOException("An iPerf3 data connection closed before the test ended.");
+                if (options.TransferBytes != completed.Bytes)
+                    throw new IOException("An iPerf3 data connection closed before the test ended.");
             }
-
-            await duration.ConfigureAwait(false);
+            else
+            {
+                await duration.ConfigureAwait(false);
+            }
             transfer.Cancel();
 
             await WriteStateAsync(control, State.End, token).ConfigureAwait(false);
@@ -261,8 +378,9 @@ public static class IperfClient
         {
             transfer.Cancel();
             receive.Cancel();
-            // Observe all transfers before disposing their sockets.
-            await Task.WhenAll(transfers).ConfigureAwait(false);
+            reports.Cancel();
+            // Observe transfers and reports before disposing the session resources.
+            await Task.WhenAll(reporting, Task.WhenAll(transfers)).ConfigureAwait(false);
         }
 
         return await Task.WhenAll(transfers).ConfigureAwait(false);
@@ -281,7 +399,9 @@ public static class IperfClient
                 if (bytes < 0 || !double.IsFinite(seconds) || seconds < 0 || seconds > 7200 ||
                     !remote.TryAdd(id, new IperfMeasurement(bytes, TimeSpan.FromSeconds(seconds))
                     {
-                        Udp = options.Udp ? ReadUdpStatistics(stream) : null
+                        Udp = options.Udp ? ReadUdpStatistics(stream) : null,
+                        TcpRetransmissions = !options.Udp && stream.TryGetProperty("retransmits", out var retransmits) &&
+                            retransmits.TryGetInt64(out var count) && count >= 0 ? count : null
                     }))
                     throw new IOException("The iPerf3 server returned invalid stream measurements.");
             }
@@ -330,6 +450,7 @@ public static class IperfClient
     {
         IperfUdpStatistics? udp = null;
         long bytes = 0;
+        long? retransmissions = null;
         var duration = TimeSpan.Zero;
         foreach (var measurement in measurements)
         {
@@ -337,11 +458,13 @@ public static class IperfClient
                 throw new IOException("The iPerf3 stream byte counts exceed the supported range.");
             bytes += measurement.Bytes;
             udp ??= measurement.Udp;
+            if (measurement.TcpRetransmissions is { } count)
+                retransmissions = checked((retransmissions ?? 0) + count);
             if (measurement.Duration > duration)
                 duration = measurement.Duration;
         }
 
-        return new IperfMeasurement(bytes, duration) { Udp = udp };
+        return new IperfMeasurement(bytes, duration) { Udp = udp, TcpRetransmissions = retransmissions };
     }
 
 }

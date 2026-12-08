@@ -61,7 +61,27 @@ iperf3 -c 127.0.0.1 -t 5
 iperf3 -c 127.0.0.1 -t 5 -R
 ```
 
-The listener serves one session at a time. Bind an explicit LAN address for remote clients or use `IPAddress.IPv6Loopback` for local IPv6 tests. The listener accepts timed tests with 1–128 TCP streams per direction and a maximum TCP block length of 128 KiB. Use stock iPerf3 defaults for socket tuning. The listener does not provide server CPU or TCP retransmit statistics.
+The listener serves one session at a time. Bind an explicit LAN address for remote clients or use `IPAddress.IPv6Loopback` for local IPv6 tests. The listener accepts timed tests with 1–128 TCP streams per direction and a maximum TCP block length of 1 MiB. Linux TCP senders report kernel retransmissions. CPU statistics are currently unavailable.
+
+## Transfer controls and platform support
+
+| Capability | Managed API and scope |
+| --- | --- |
+| Live intervals | Set `Progress` and `ReportInterval` on `IperfOptions` or `IperfListenerOptions`. Each callback reports local upload/download deltas. For a UI, supply a `Progress<IperfInterval>` created on its synchronization context. |
+| Fixed-size TCP | Set `TransferBytes` for single-stream upload or reverse download. This replaces the timed stopping condition. The sender and receiver still report independently. Stock peers use `-n`. |
+| Bandwidth limiting | Set `TcpBitsPerSecond` per sending stream or `UdpBitsPerSecond` for UDP. The managed sender paces traffic in userspace. |
+| TCP retransmissions | `IperfMeasurement.TcpRetransmissions` is populated for Linux managed senders and stock peers that report the value. An unavailable counter is null. |
+| Buffers and window | `SendBufferSize` and `ReceiveBufferSize` tune local data sockets. `SocketWindowBytes` sends the stock symmetric `-w` request and supplies the local defaults for both buffers. The OS negotiates the advertised TCP window and can clamp or scale requests. |
+| Block and datagram sizes | Use `TcpBlockSize` up to 1 MiB or `UdpDatagramSize`. The UDP size includes the iPerf3 header. |
+| Warm-up omission | Set `OmitSeconds` for a timed TCP test. The transfer runs during warm-up and the measured interval excludes it. Stock peers use `-O`. |
+| Local binding | Set `LocalAddress` for client control and data sockets, or bind the listener to an explicit endpoint. `LocalInterface` binds by name on Linux, subject to OS permission. |
+| Timeouts | Set `ConnectTimeout` and `SessionTimeout`. The listener also exposes `FixedSizeTimeout` for fixed-size sessions without an explicit session deadline. |
+| DSCP and traffic class | Set the six-bit `Dscp` codepoint. The IPv4 option uses the platform socket API. IPv4 and IPv6 were verified on Linux. |
+| TCP MSS | Set `TcpMaximumSegmentSize` to request Linux `TCP_MAXSEG` on the local socket and send the iPerf3 MSS option to the peer. |
+| Zero-copy TCP | Set `UseZeroCopy` on Linux, or use `-Z` with a stock client. Managed senders reuse a bounded temporary file for full blocks via `Socket.SendFileAsync`. A short final block uses the pooled managed buffer. Regular TCP transfers also reuse pooled buffers. |
+| SCTP | Pending. This QA host cannot open SCTP sockets. |
+
+Fixed-size and warm-up omission currently apply to TCP. UDP supports one stream per test.
 
 ## Authentication
 
@@ -102,7 +122,7 @@ Start a stock server with `iperf3 -s -B 127.0.0.1 -p 5201`, then run:
 dotnet run --project managed/InteropSmoke -c Release -- 127.0.0.1 5201
 ```
 
-The smoke test checks both TCP directions with one and four streams, simultaneous TCP transfer, both UDP directions, result consistency, cancellation, and a follow-up session. Use `::1` as the bind address and client host to repeat over IPv6.
+The smoke test checks both TCP directions with one and four streams, simultaneous TCP transfer, both UDP directions, fixed-size TCP, paced TCP with omitted warm-up, live callback delivery, TCP tuning, deadlines, cancellation, and a follow-up session. Linux fixed-size cases exercise the sendfile path. Use `::1` as the bind address and client host to repeat over IPv6.
 
 
 To exercise the managed listener with stock clients, pass the iPerf3 executable as the third argument. The test starts and stops the listener and verifies TCP, bidirectional TCP, UDP, and authentication. It generates temporary RSA keys for the authenticated listener test.

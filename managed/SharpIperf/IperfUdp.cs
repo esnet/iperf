@@ -50,7 +50,7 @@ internal static class IperfUdp
     }
 
     internal static async Task<IperfMeasurement> TransferAsync(Socket socket, bool receive, long start, int blockSize,
-        long rate, bool counters64, CancellationToken token)
+        long rate, bool counters64, CancellationToken token, TransferCounter? counter = null)
     {
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         // The 32-bit and 64-bit wire headers carry seconds, microseconds, and the packet sequence.
@@ -104,10 +104,7 @@ internal static class IperfUdp
                 }
                 else
                 {
-                    double scheduled = bytes * 8d / rate;
-                    double remaining = scheduled - Stopwatch.GetElapsedTime(start).TotalSeconds;
-                    if (remaining > 0)
-                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, remaining * 1000)), token).ConfigureAwait(false);
+                    await IperfSocketOptions.PaceAsync(bytes, rate, start, token).ConfigureAwait(false);
 
                     long ticks = DateTime.UtcNow.Ticks - DateTime.UnixEpoch.Ticks;
                     BinaryPrimitives.WriteUInt32BigEndian(buffer, (uint)(ticks / TimeSpan.TicksPerSecond));
@@ -120,6 +117,7 @@ internal static class IperfUdp
                     bytes += await socket.SendAsync(buffer, SocketFlags.None, token).ConfigureAwait(false);
                     packets++;
                 }
+                counter?.Update(bytes);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)

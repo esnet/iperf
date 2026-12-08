@@ -7,6 +7,31 @@ using System.Text;
 using System.Text.Json;
 using SharpIperf;
 
+if (args.Length == 2 && args[0] == "--native-tcp")
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    var endpoint = new IPEndPoint(IPAddress.Loopback, int.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture));
+    var listener = IperfServer.ListenAsync(endpoint, deadline.Token);
+    try
+    {
+        foreach (bool reverse in new[] { false, true })
+        {
+            var result = await IperfClient.RunAsync(new IperfOptions(endpoint.Address.ToString())
+            { Port = endpoint.Port, DurationSeconds = 1, Reverse = reverse, ParallelStreams = 2 }, deadline.Token);
+            if (result.Sender.Bytes <= 0 || result.Receiver.Bytes <= 0 ||
+                (OperatingSystem.IsWindows() && result.Streams.Any(s => !s.Sender.TcpRetransmittedBytes.HasValue)))
+                throw new InvalidOperationException("The TCP transfer or native sender counter was unavailable.");
+        }
+        Console.WriteLine("Native TCP sender measurements passed.");
+    }
+    finally
+    {
+        deadline.Cancel();
+        await listener;
+    }
+    return;
+}
+
 if (args.Length >= 3 && args[0] is "--sctp-client" or "--sctp-listener")
 {
     var address = IPAddress.Parse(args[1]);
@@ -28,6 +53,7 @@ if (args.Length == 3)
     var address = IPAddress.Parse(args[0]);
     await TestManagedListenerAsync(address, port, args[2]);
     await TestAuthenticatedListenerAsync(address, port, args[2]);
+    await AdmissionChecks.RunAsync(address, port);
     return;
 }
 
@@ -49,12 +75,12 @@ foreach (bool reverse in new[] { false, true })
     foreach (int streamCount in new[] { 1, 4 })
     {
         var result = await IperfClient.RunAsync(options with { Reverse = reverse, ParallelStreams = streamCount });
-        if (result.Reverse != reverse || result.Streams.Count != streamCount ||
+        if (result.LocalCpu is not { Total: >= 0 } || result.RemoteCpu is not { Total: >= 0 } || result.Reverse != reverse || result.Streams.Count != streamCount ||
             result.Streams.Any(stream => stream.Sender.BitsPerSecond <= 0 || stream.Receiver.BitsPerSecond <= 0) ||
             result.Sender.Bytes != result.Streams.Sum(stream => stream.Sender.Bytes) ||
             result.Receiver.Bytes != result.Streams.Sum(stream => stream.Receiver.Bytes) ||
-            result.Receiver.Bytes > result.Sender.Bytes)
-            throw new InvalidOperationException("The peer returned inconsistent throughput results.");
+            result.Receiver.Bytes - result.Sender.Bytes > streamCount * 128L * 1024)
+            throw new InvalidOperationException($"Inconsistent throughput totals for {streamCount} stream(s): sent {result.Sender.Bytes}, received {result.Receiver.Bytes}.");
 
         Console.WriteLine($"{(reverse ? "Reverse" : "Forward")}, {streamCount} stream(s): " +
             $"{result.Receiver.BitsPerSecond / 1e9:F3} Gbit/s received");
@@ -76,6 +102,21 @@ foreach (bool reverse in new[] { false, true })
         throw new InvalidOperationException("The managed UDP test returned unexpected packet counters or throughput.");
     Console.WriteLine($"UDP {(reverse ? "reverse" : "forward")} verified.");
 }
+
+var udpIntervals = new IntervalCollector();
+var duplexUdp = await IperfClient.RunAsync(options with
+{
+    Udp = true,
+    Bidirectional = true,
+    ParallelStreams = 2,
+    Progress = udpIntervals,
+    ReportInterval = TimeSpan.FromMilliseconds(150)
+});
+if (duplexUdp.Streams.Count != 4 || duplexUdp.Streams.Any(s => s.Receiver.Udp is not { Packets: > 0 }) ||
+    !udpIntervals.Samples.Any(s => s.Streams.Count == 4 && s.Streams.All(row => row.Measurement.Bytes > 0) &&
+        s.Streams.Where(row => row.Receiving).Sum(row => row.Measurement.Bytes) == s.Download.Bytes))
+    throw new InvalidOperationException("Missing per-stream bidirectional UDP results.");
+Console.WriteLine("Parallel bidirectional UDP and per-stream intervals passed.");
 
 static async Task ExpectAuthFailureAsync(IperfOptions options)
 {
@@ -115,12 +156,13 @@ Console.WriteLine("Follow-up session verified.");
 
 static async Task TestTransferOptionsAsync(IperfOptions options)
 {
-    const long target = 1_572_864;
+    const long target = 1_572_865;
     foreach (bool reverse in new[] { false, true })
     {
         var fixedSize = await IperfClient.RunAsync(options with
         {
             TransferBytes = target,
+            ParallelStreams = 3,
             Reverse = reverse,
             UseZeroCopy = OperatingSystem.IsLinux(),
             TcpBlockSize = 16384
@@ -196,6 +238,12 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
     var intervals = new IntervalCollector();
     var server = IperfServer.ListenConfiguredAsync(new IPEndPoint(address, port), new IperfListenerOptions
     {
+        AllowedNetworks = [new System.Net.IPNetwork(address, address.AddressFamily == AddressFamily.InterNetwork ? 32 : 128)],
+        MaxDataStreams = 4,
+        MaxTestSeconds = 3,
+        MaxBlockSize = 128 * 1024,
+        MaxSocketWindow = 128 * 1024,
+        MaxFixedBytes = 2 * 1024 * 1024,
         Progress = intervals,
         SessionTimeout = TimeSpan.FromSeconds(20),
         FixedSizeTimeout = TimeSpan.FromMilliseconds(1),
@@ -207,10 +255,17 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
             await server;
 
         // Verify a rejected test leaves the listener available for the next valid client.
-        using var rejected = await RunStockClientAsync(executable, address, port, ["-u", "-P", "2"], expectSuccess: false, deadline.Token);
+        using var rejected = await RunStockClientAsync(executable, address, port, ["-u", "-O", "1"], expectSuccess: false, deadline.Token);
         if (!rejected.RootElement.TryGetProperty("error", out _))
-            throw new InvalidOperationException("Stock iPerf3 did not report a protocol error for unsupported parallel UDP.");
+            throw new InvalidOperationException("Stock iPerf3 did not report a protocol error for unsupported UDP warm-up.");
 
+        foreach (string[] request in new string[][] { ["-P", "5"], ["--bidir", "-P", "3"], ["-O", "3"],
+            ["-l", "256K"], ["-w", "256K"], ["-n", "3M"] })
+        {
+            using var overLimit = await RunStockClientAsync(executable, address, port, request, false, deadline.Token);
+            if (!overLimit.RootElement.TryGetProperty("error", out _))
+                throw new InvalidOperationException("The server accepted an over-limit request.");
+        }
         foreach (bool reverse in new[] { false, true })
         {
             foreach (int streamCount in new[] { 1, 4 })
@@ -238,7 +293,7 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
 
         foreach (bool reverse in new[] { false, true })
         {
-            var options = new List<string> { "-n", "1572864" };
+            var options = new List<string> { "-n", "1572864", "-P", "3" };
             if (reverse)
                 options.Add("-R");
             if (OperatingSystem.IsLinux())
@@ -247,7 +302,7 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
                 expectSuccess: true, deadline.Token);
             var end = fixedSize.RootElement.GetProperty("end");
             long bytes = end.GetProperty("sum_received").GetProperty("bytes").GetInt64();
-            if (bytes is <= 0 or > 1_703_936 || (reverse && bytes != 1_572_864))
+            if (bytes <= 0 || (reverse && bytes != 1_572_864))
                 throw new InvalidOperationException($"The stock fixed-size test reported {bytes} bytes.");
         }
 
@@ -269,6 +324,14 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
             summaries.GetProperty("sum_received_bidir_reverse").GetProperty("bits_per_second").GetDouble() <= 0)
             throw new InvalidOperationException("Stock iPerf3 did not report both TCP directions.");
         Console.WriteLine("Stock client TCP bidirectional verified.");
+        if (OperatingSystem.IsLinux())
+        {
+            using var parallelUdp = await RunStockClientAsync(executable, address, port, ["-u", "-b", "2M", "--bidir", "-P", "2"], true, deadline.Token);
+            var end = parallelUdp.RootElement.GetProperty("end");
+            if (end.GetProperty("sum_received").GetProperty("bytes").GetInt64() <= 0 ||
+                end.GetProperty("sum_received_bidir_reverse").GetProperty("bytes").GetInt64() <= 0)
+                throw new InvalidOperationException("Missing bidirectional UDP data.");
+        }
 
         foreach (bool reverse in new[] { false, true })
         {

@@ -51,6 +51,7 @@ public static class IperfServer
             throw new ArgumentOutOfRangeException(nameof(options), "Invalid timeout or report interval.");
         if (options.LocalInterface is { } name && (name.Length == 0 || name.Contains('\0')))
             throw new ArgumentException("Specify a nonempty interface name without null characters.", nameof(options));
+        var admission = new IperfAdmission(options);
         var authentication = options.Authentication;
         using var privateKey = authentication is null ? null : RSA.Create();
         privateKey?.ImportFromPem(authentication!.PrivateKeyPem);
@@ -65,7 +66,9 @@ public static class IperfServer
                 using var client = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    await ServeSessionAsync(listener, client, options, privateKey, cancellationToken).ConfigureAwait(false);
+                    if (!admission.Allows(((IPEndPoint)client.Client.RemoteEndPoint!).Address))
+                        continue;
+                    await ServeSessionAsync(listener, client, options, admission, privateKey, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception exception) when (exception is IOException or SocketException or OperationCanceledException or PlatformNotSupportedException)
                 {
@@ -83,7 +86,7 @@ public static class IperfServer
     }
 
     private static async Task ServeSessionAsync(TcpListener listener, TcpClient client,
-        IperfListenerOptions options, RSA? privateKey, CancellationToken token)
+        IperfListenerOptions options, IperfAdmission admission, RSA? privateKey, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (options.SessionTimeout is { } sessionTimeout)
@@ -100,7 +103,7 @@ public static class IperfServer
 
         await WriteStateAsync(control, State.Parameters, phase.Token).ConfigureAwait(false);
         using var json = await ReadJsonAsync(control, phase.Token).ConfigureAwait(false);
-        if (options.Authentication is { } authentication && !IperfAuthentication.Authorize(json.RootElement, authentication, privateKey!))
+        if (options.Authentication is { } authentication && !admission.Authorize(peer.Address, json.RootElement, authentication, privateKey!))
         {
             await WriteServerErrorAsync(control, 142, phase.Token).ConfigureAwait(false);
             return;
@@ -114,6 +117,12 @@ public static class IperfServer
         }
 
         int streamCount = settings.Streams * (settings.Bidirectional ? 2 : 1);
+        if (streamCount > options.MaxDataStreams || settings.DurationSeconds + settings.OmitSeconds > options.MaxTestSeconds ||
+            settings.Bytes > options.MaxFixedBytes || settings.BlockSize > options.MaxBlockSize || settings.Window > options.MaxSocketWindow)
+        {
+            await WriteServerErrorAsync(control, 13, phase.Token).ConfigureAwait(false);
+            return;
+        }
         using var sctpListener = settings.Sctp ? OpenSctpListener(client, settings, options) : null;
         if (settings.Sctp && sctpListener is null)
         {
@@ -122,6 +131,7 @@ public static class IperfServer
         }
 
         var data = new List<Socket>(streamCount);
+        var peers = new List<IPEndPoint>();
         bool overrideMss = false;
         try
         {
@@ -134,7 +144,8 @@ public static class IperfServer
                 IperfSocketOptions.Configure(socket, settings.Window, settings.Window, settings.TypeOfService);
                 socket.Bind(local);
                 await WriteStateAsync(control, State.CreateStreams, phase.Token).ConfigureAwait(false);
-                await IperfUdp.AcceptAsync(socket, peer.Address, phase.Token).ConfigureAwait(false);
+                while (peers.Count < streamCount)
+                    peers.Add(await IperfUdp.AcceptAsync(socket, peer.Address, peers, phase.Token).ConfigureAwait(false));
             }
             else
             {
@@ -161,7 +172,9 @@ public static class IperfServer
                 ? await IperfFilePayload.CreateAsync(settings.BlockSize, phase.Token).ConfigureAwait(false) : null;
             await WriteStateAsync(control, State.Start, phase.Token).ConfigureAwait(false);
             await WriteStateAsync(control, State.Running, phase.Token).ConfigureAwait(false);
-            var measurements = await MeasureAsync(control, data, settings, options, payload, phase.Token).ConfigureAwait(false);
+            var cpuStart = CpuSnapshot.Capture();
+            var measurements = await MeasureAsync(control, data, peers, settings, options, payload, phase.Token).ConfigureAwait(false);
+            var cpu = cpuStart.Finish();
             foreach (var stream in data)
                 stream.Dispose();
             data.Clear();
@@ -174,7 +187,7 @@ public static class IperfServer
             using var clientResults = await ReadJsonAsync(control, phase.Token).ConfigureAwait(false);
             if (clientResults.RootElement.ValueKind != JsonValueKind.Object)
                 return;
-            await WriteResultsAsync(control, measurements, settings.Reverse || settings.Bidirectional, phase.Token).ConfigureAwait(false);
+            await WriteResultsAsync(control, measurements, settings.Reverse || settings.Bidirectional, cpu, phase.Token).ConfigureAwait(false);
             await WriteStateAsync(control, State.DisplayResults, phase.Token).ConfigureAwait(false);
             await ExpectAsync(control, State.Done, phase.Token).ConfigureAwait(false);
         }
@@ -247,21 +260,21 @@ public static class IperfServer
         }
     }
 
-    private static async Task<IperfMeasurement[]?> MeasureAsync(NetworkStream control, List<Socket> data,
+    private static async Task<IperfMeasurement[]?> MeasureAsync(NetworkStream control, List<Socket> data, List<IPEndPoint> peers,
         TestSettings settings, IperfListenerOptions options, IperfFilePayload? payload, CancellationToken token)
     {
         using var transfer = CancellationTokenSource.CreateLinkedTokenSource(token);
         long start = Stopwatch.GetTimestamp();
         var warmup = TimeSpan.FromSeconds(settings.OmitSeconds);
-        var counters = data.Select(_ => new TransferCounter()).ToArray();
+        var counters = Enumerable.Range(0, settings.Udp ? peers.Count : data.Count).Select(_ => new TransferCounter()).ToArray();
         var reporting = TransferCounter.ReportAsync(options.Progress, options.ReportInterval, warmup, start,
             counters, i => !settings.Sends(i), transfer.Token);
-        var tasks = data.Select((stream, i) => settings.Udp
-            ? IperfUdp.TransferAsync(stream, !settings.Sends(i), start, settings.BlockSize, settings.Rate,
-                settings.Counters64, transfer.Token, counters[i])
-            : TransferAsync(stream, !settings.Sends(i), start, settings.BlockSize, transfer.Token, settings.Rate,
-                settings.Sends(i) && settings.Bytes > 0 ? settings.Bytes : null, warmup, counters[i], payload, trackTcp: !settings.Sctp)).ToArray();
-        var measurements = Task.WhenAll(tasks);
+        var measurements = settings.Udp
+            ? IperfUdp.MeasureListenerAsync(data[0], peers, settings.Sends, start, settings.BlockSize, settings.Rate,
+                settings.Counters64, counters, transfer.Token)
+            : Task.WhenAll(data.Select((stream, i) => TransferAsync(stream, !settings.Sends(i), start, settings.BlockSize,
+                transfer.Token, settings.Rate, settings.Sends(i) && settings.Bytes > 0 ? ShareBytes(settings.Bytes, i, data.Count) : null,
+                warmup, counters[i], payload, trackTcp: !settings.Sctp)));
         State state;
         try
         {
@@ -322,10 +335,10 @@ public static class IperfServer
             omit is < 0 or > 60 || window is < 0 or > IperfSocketOptions.MaxBufferSize ||
             mss is < 0 or > 65535 || (mss > 0 && !OperatingSystem.IsLinux()) || tos is < 0 or > 255 ||
             bytes is < 0 or > IperfSocketOptions.MaxExactJsonInteger || rate is < 0 or > IperfSocketOptions.MaxExactJsonInteger ||
-            (bytes > 0 && (streams != 1 || bidirectional || omit > 0)) ||
+            (bytes > 0 && (bidirectional || omit > 0)) ||
             (sctp && (bytes > 0 || mss > 0 || zeroCopy)) ||
             (zeroCopy && (udp || ((reverse || bidirectional) && !OperatingSystem.IsLinux()))) ||
-            (udp && (bidirectional || streams != 1 || blockSize < (counters64 ? 16 : 12) ||
+            (udp && (blockSize < (counters64 ? 16 : 12) ||
                 rate == 0 || rate > IperfUdp.MaxRate || omit > 0 || bytes > 0 || mss > 0)))
             return null;
 

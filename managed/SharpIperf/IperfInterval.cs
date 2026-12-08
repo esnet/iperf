@@ -6,7 +6,17 @@ namespace SharpIperf;
 /// <param name="Elapsed">Time elapsed since the measured portion of the test began.</param>
 /// <param name="Upload">Locally sent payload for the interval.</param>
 /// <param name="Download">Locally received payload for the interval.</param>
-public sealed record IperfInterval(TimeSpan Elapsed, IperfMeasurement Upload, IperfMeasurement Download);
+public sealed record IperfInterval(TimeSpan Elapsed, IperfMeasurement Upload, IperfMeasurement Download)
+{
+    /// <summary>Gets local interval deltas in wire stream order.</summary>
+    public IReadOnlyList<IperfIntervalStream> Streams { get; init; } = [];
+}
+
+/// <summary>A single local data stream during a reporting interval.</summary>
+/// <param name="Id">The wire stream identifier.</param>
+/// <param name="Receiving">Whether the local endpoint is receiving.</param>
+/// <param name="Measurement">Bytes and duration during this interval.</param>
+public sealed record IperfIntervalStream(int Id, bool Receiving, IperfMeasurement Measurement);
 
 internal sealed class TransferCounter
 {
@@ -29,6 +39,7 @@ internal sealed class TransferCounter
 
             using var timer = new PeriodicTimer(period);
             var previous = TimeSpan.Zero;
+            var last = new long[counters.Length];
             long previousUpload = 0;
             long previousDownload = 0;
             while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
@@ -36,15 +47,22 @@ internal sealed class TransferCounter
                 var elapsed = Stopwatch.GetElapsedTime(start) - warmup;
                 long upload = 0;
                 long download = 0;
+                var streams = new IperfIntervalStream[counters.Length];
                 for (int index = 0; index < counters.Length; index++)
                 {
-                    if (receives(index))
-                        download += counters[index].Bytes;
+                    long current = counters[index].Bytes;
+                    bool receiving = receives(index);
+                    streams[index] = new IperfIntervalStream(IperfProtocol.StreamId(index), receiving,
+                        new IperfMeasurement(current - last[index], elapsed - previous));
+                    last[index] = current;
+                    if (receiving)
+                        download += current;
                     else
-                        upload += counters[index].Bytes;
+                        upload += current;
                 }
                 progress.Report(new IperfInterval(elapsed, new IperfMeasurement(upload - previousUpload, elapsed - previous),
-                    new IperfMeasurement(download - previousDownload, elapsed - previous)));
+                    new IperfMeasurement(download - previousDownload, elapsed - previous))
+                { Streams = Array.AsReadOnly(streams) });
                 previousUpload = upload;
                 previousDownload = download;
                 previous = elapsed;

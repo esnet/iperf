@@ -56,7 +56,7 @@ public sealed class IperfServerAuthentication
 
 internal static class IperfAuthentication
 {
-    private const int ClockSkewSeconds = 10;
+    internal const int ClockSkewSeconds = 10;
 
     internal static string CreateToken(IperfClientAuthentication authentication)
     {

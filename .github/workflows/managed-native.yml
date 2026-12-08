@@ -1,0 +1,24 @@
+name: Managed native TCP QA
+on:
+  push:
+    branches: [qa/managed-native]
+  pull_request:
+    paths:
+      - 'managed/**'
+      - '.github/workflows/managed-native.yml'
+permissions:
+  contents: read
+jobs:
+  native-tcp:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet run --project managed/InteropSmoke -c Release -- --native-tcp 5201

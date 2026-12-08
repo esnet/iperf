@@ -47,19 +47,20 @@ internal static class IperfProtocol
         return control.WriteAsync(error, token);
     }
 
-    internal static Task WriteResultsAsync(NetworkStream control, IperfMeasurement[] measurements, bool sender,
+    internal static Task WriteResultsAsync(NetworkStream control, IperfMeasurement[] measurements, bool sender, IperfCpuUsage cpu,
         CancellationToken token) =>
         WriteJsonAsync(control, new
         {
-            cpu_util_total = 0,
-            cpu_util_user = 0,
-            cpu_util_system = 0,
+            cpu_util_total = cpu.Total,
+            cpu_util_user = cpu.User,
+            cpu_util_system = cpu.System,
             sender_has_retransmits = sender ? (measurements.Any(m => m.TcpRetransmissions.HasValue) ? 1 : 0) : -1,
             streams = measurements.Select((measurement, i) => new
             {
                 id = StreamId(i),
                 bytes = measurement.Bytes,
                 retransmits = measurement.TcpRetransmissions ?? -1,
+                tcp_retransmitted_bytes = measurement.TcpRetransmittedBytes,
                 jitter = measurement.Udp?.Jitter.TotalSeconds ?? 0,
                 errors = measurement.Udp?.LostPackets ?? 0,
                 packets = measurement.Udp?.Packets ?? 0,
@@ -70,7 +71,7 @@ internal static class IperfProtocol
 
     internal static async Task<IperfMeasurement> TransferAsync(Socket socket, bool receive, long start, int blockSize,
         CancellationToken token, long rate = 0, long? byteLimit = null, TimeSpan warmup = default,
-        TransferCounter? counter = null, IperfFilePayload? filePayload = null, bool trackTcp = true)
+        TransferCounter? counter = null, IperfFilePayload? filePayload = null, bool trackTcp = true, ReceiveTarget? receiveTarget = null)
     {
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         // Retain one pooled buffer per stream and reuse it for the entire test.
@@ -109,6 +110,8 @@ internal static class IperfProtocol
                 if (count == 0)
                     break;
 
+                if (receiveTarget is not null)
+                    count = receiveTarget.Credit(count);
                 total += count;
                 if (Stopwatch.GetElapsedTime(start) >= warmup)
                 {
@@ -134,9 +137,31 @@ internal static class IperfProtocol
         uint? final = baseline.HasValue ? IperfSocketOptions.Retransmits(socket) : null;
         return new IperfMeasurement(measured, elapsed > warmup ? elapsed - warmup : TimeSpan.Zero)
         {
-            TcpRetransmissions = final >= baseline ? final - baseline : null
+            TcpRetransmissions = OperatingSystem.IsLinux() && final >= baseline ? final - baseline : null,
+            TcpRetransmittedBytes = OperatingSystem.IsWindows() && final >= baseline ? final - baseline : null
         };
     }
+
+    // A reverse stock sender can divide its payload unevenly among the connections.
+    internal sealed class ReceiveTarget(long target, CancellationTokenSource completed)
+    {
+        private long remaining = target;
+
+        internal int Credit(int count)
+        {
+            lock (this)
+            {
+                int credited = (int)Math.Min(count, remaining);
+                remaining -= credited;
+                if (credited > 0 && remaining == 0)
+                    completed.Cancel();
+                return credited;
+            }
+        }
+    }
+
+    internal static long? ShareBytes(long? total, int index, int streams) =>
+        total is { } bytes ? bytes / streams + (index < bytes % streams ? 1 : 0) : null;
 
     // Stock iPerf3 assigns IDs 1, 3, 4, ... in connection order.
     internal static int StreamId(int index) => index == 0 ? 1 : index + 2;

@@ -2,7 +2,7 @@
 
 SharpIperf provides a .NET 8 client and listener for stock iPerf3. TCP and UDP use .NET sockets. Linux SCTP uses the system C library to open a kernel SCTP socket, then uses .NET for socket I/O. Applications can use the library without installing the iPerf3 executable or libiperf.
 
-The client and listener support timed TCP and UDP tests over IPv4 and IPv6. TCP supports parallel streams, upload, reverse download, and simultaneous bidirectional testing. UDP supports one stream in either direction with a configurable target rate and datagram length. All transports support cancellation and optional RSA-OAEP credential authentication. The default port is 5201. iPerf2 is outside this library’s scope.
+The client and listener support timed TCP and UDP tests over IPv4 and IPv6. TCP supports parallel streams, upload, reverse download, and simultaneous bidirectional testing. UDP supports parallel streams and simultaneous upload and download with a configurable rate per stream and datagram length. All transports support cancellation and optional RSA-OAEP credential authentication. The default port is 5201. iPerf2 is outside this library’s scope.
 
 ## Use from C#
 
@@ -45,7 +45,7 @@ var udp = await IperfClient.RunAsync(new IperfOptions("iperf.example.net")
 Console.WriteLine(udp.Receiver.Udp);
 ```
 
-`ParallelStreams` applies per direction for bidirectional TCP. The top-level sender and receiver summaries aggregate across the whole test. Use `IperfStreamResult.Reverse` to distinguish directions. UDP uses TCP for control and the same numeric port over UDP for payload traffic. UDP results include packet counts, detected loss, and interarrival jitter.
+`ParallelStreams` applies per direction for bidirectional tests. The top-level sender and receiver summaries aggregate across the whole test. Use `IperfStreamResult.Reverse` to distinguish directions. UDP uses TCP for control and the same numeric port over UDP for payload traffic. UDP results include packet counts, detected loss, and interarrival jitter.
 
 ## Host an iPerf3 listener
 
@@ -61,16 +61,16 @@ iperf3 -c 127.0.0.1 -t 5
 iperf3 -c 127.0.0.1 -t 5 -R
 ```
 
-The listener serves one session at a time. Bind an explicit LAN address for remote clients or use `IPAddress.IPv6Loopback` for local IPv6 tests. The listener accepts timed tests with 1–128 TCP streams per direction and a maximum TCP block length of 1 MiB. Linux TCP senders report kernel retransmissions. CPU statistics are currently unavailable.
+The listener serves one session at a time. Bind an explicit LAN address for remote clients or use `IPAddress.IPv6Loopback` for local IPv6 tests. The listener accepts timed tests with 1–128 TCP streams per direction and a maximum TCP block length of 1 MiB. Linux TCP senders report kernel retransmissions. Client results expose process CPU utilization for each peer through LocalCpu and RemoteCpu. Values cover the transfer period, including warm-up. A fully occupied logical CPU contributes 100 percent.
 
 ## Transfer controls and platform support
 
 | Capability | Managed API and scope |
 | --- | --- |
-| Live intervals | Set `Progress` and `ReportInterval` on `IperfOptions` or `IperfListenerOptions`. Each callback reports local upload/download deltas. With TCP warm-up enabled, the first reporting period begins after warm-up ends. For a UI, supply a `Progress<IperfInterval>` created on its synchronization context. |
-| Fixed-size TCP | Set `TransferBytes` for single-stream upload or reverse download. This replaces the timed stopping condition. The sender and receiver still report independently. Stock peers use `-n`. |
+| Live intervals | Set `Progress` and `ReportInterval` on `IperfOptions` or `IperfListenerOptions`. Each callback reports local upload/download deltas. Its Streams collection gives the wire ID, local direction and byte count for each stream over that same period. With TCP warm-up enabled, the first reporting period begins after warm-up ends. For a UI, supply a `Progress<IperfInterval>` created on its synchronization context. |
+| Fixed-size TCP | Set `TransferBytes` for the aggregate byte target across parallel TCP streams in one direction. This replaces the timed stopping condition. The sender and receiver still report independently. Stock peers use `-n`. |
 | Bandwidth limiting | Set `TcpBitsPerSecond` per sending stream or `UdpBitsPerSecond` for UDP. The managed sender paces traffic in userspace. |
-| TCP retransmissions | `IperfMeasurement.TcpRetransmissions` is populated for Linux managed senders and stock peers that report the value. An unavailable counter is null. |
+| TCP retransmissions | `IperfMeasurement.TcpRetransmissions` is populated for Linux managed senders and stock peers that report the value. Windows managed TCP senders expose TCP_INFO_v0.BytesRetrans as TcpRetransmittedBytes. Managed peers exchange the byte value as an optional JSON field. Counters are null when unavailable. |
 | Buffers and window | `SendBufferSize` and `ReceiveBufferSize` tune local data sockets. `SocketWindowBytes` sends the stock symmetric `-w` request and supplies the local defaults for both buffers. The OS negotiates the advertised TCP window and can clamp or scale requests. |
 | Block and datagram sizes | Use `TcpBlockSize` up to 1 MiB or `UdpDatagramSize`. The UDP size includes the iPerf3 header. |
 | Warm-up omission | Set `OmitSeconds` for a timed TCP test. The transfer runs during warm-up and the measured interval excludes it. Stock peers use `-O`. |
@@ -81,7 +81,7 @@ The listener serves one session at a time. Bind an explicit LAN address for remo
 | Zero-copy TCP | Set `UseZeroCopy` on Linux, or use `-Z` with a stock client. Managed senders reuse a bounded temporary file for full blocks via `Socket.SendFileAsync`. A short final block uses the pooled managed buffer. Regular TCP transfers also reuse pooled buffers. |
 | SCTP | Set `Sctp = true` on Linux with SCTP enabled in the kernel. Use `SctpBlockSize` to configure SCTP block length. |
 
-Fixed-size and warm-up omission currently apply to TCP. UDP supports one stream per test.
+Fixed-size and warm-up omission currently apply to TCP. Aggregate UDP results sum packet and loss counts and report the largest per-stream jitter.
 
 ## SCTP on Linux
 
@@ -123,12 +123,36 @@ For a managed client, set `Authentication = new IperfClientAuthentication(userna
 
 The implementation uses the stock RSA-OAEP mode. It encrypts the credential token and checks the listener-side timestamp within 10 seconds. Throughput payloads and other control traffic remain unencrypted.
 
+### Listener admission
+
+Pass an `IperfListenerOptions` instance to `ListenConfiguredAsync`. For example, a LAN listener can use the following policy.
+
+```csharp
+var limits = new IperfListenerOptions
+{
+    AllowedNetworks = [System.Net.IPNetwork.Parse("192.168.2.0/24")],
+    MaxDataStreams = 8,
+    MaxTestSeconds = 60,
+    MaxBlockSize = 128 * 1024,
+    MaxSocketWindow = 256 * 1024,
+    MaxFixedBytes = 64 * 1024 * 1024,
+    SessionTimeout = TimeSpan.FromMinutes(2),
+    Authentication = policy
+};
+```
+
+A null allowlist accepts any client IP. An empty list denies all. Data connections must match the control peer's IP. Stream limits count both directions. Duration includes warm-up, and the socket-window limit applies to explicit client requests. The defaults allow 256 total streams, 3,660 seconds including warm-up, 1 MiB blocks, 16 MiB requested windows and fixed transfers up to 2^53 − 1 bytes.
+
+Each authenticated listener remembers accepted credential tokens for 21 seconds and rejects reuse. The default limit is five failed authentications per source IP in a one-minute window. Configure these with `MaxFailedAttempts` and `AttemptWindow`. Admission state is in memory for that listener's lifetime. Restarting clears it. Both the replay and failure caches are bounded at 4,096 entries and reject new admissions when at capacity.
+
 ## Build and cross-target
 
 ```sh
 dotnet build managed/SharpIperf -c Release
 dotnet build managed/SharpIperf -c Release -r win-arm64 --self-contained false
 ```
+
+Create a local NuGet package with `dotnet pack managed/SharpIperf -c Release -o artifacts`. The default package version is `0.1.0-preview.1`. To set the release version, pass `-p:PackageVersion=<version>`. Install from that directory with `dotnet add package SharpIperf --version 0.1.0-preview.1 --source /path/to/artifacts`.
 
 The default build emits portable managed IL. Use `-r` or `-p:RuntimeIdentifier=<rid>` for a framework-dependent build targeting a particular runtime.
 

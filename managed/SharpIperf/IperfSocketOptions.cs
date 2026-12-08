@@ -52,6 +52,20 @@ internal static class IperfSocketOptions
 
     internal static uint? Retransmits(Socket socket)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // SIO_TCP_INFO with version zero returns TCP_INFO_v0. BytesRetrans is a ULONG.
+            var info = new byte[128];
+            try
+            {
+                int length = socket.IOControl(unchecked((int)0xD8000027), new byte[4], info);
+                return length >= 72 ? BitConverter.ToUInt32(info, 68) : null;
+            }
+            catch (SocketException)
+            {
+                return null;
+            }
+        }
         if (!OperatingSystem.IsLinux())
             return null;
 

@@ -150,6 +150,7 @@ static async Task TestTransferOptionsAsync(IperfOptions options)
     });
     if (paced.Receiver.Duration.TotalSeconds is < 0.8 or > 1.4 ||
         paced.Receiver.BitsPerSecond is < 5_000_000 or > 11_000_000 ||
+        !intervals.Samples.TryPeek(out var first) || first.Elapsed < TimeSpan.FromMilliseconds(150) ||
         !intervals.Samples.Any(sample => sample.Download.Bytes > 0) ||
         (OperatingSystem.IsLinux() && !paced.Sender.TcpRetransmissions.HasValue))
         throw new InvalidOperationException($"Paced TCP with warm-up and interval reporting returned {paced}.");
@@ -196,6 +197,8 @@ static async Task TestManagedListenerAsync(IPAddress address, int port, string e
     var server = IperfServer.ListenConfiguredAsync(new IPEndPoint(address, port), new IperfListenerOptions
     {
         Progress = intervals,
+        SessionTimeout = TimeSpan.FromSeconds(20),
+        FixedSizeTimeout = TimeSpan.FromMilliseconds(1),
         ReportInterval = TimeSpan.FromMilliseconds(200)
     }, deadline.Token);
     try

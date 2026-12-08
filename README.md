@@ -1,6 +1,6 @@
 # SharpIperf
 
-SharpIperf is Asylum Software’s fork of [ESnet iPerf3](https://github.com/esnet/iperf). The managed .NET 8 library under [`managed/SharpIperf`](managed/SharpIperf) implements iPerf3 TCP, UDP, and native Linux SCTP testing in C#. It includes both a client for stock iPerf3 servers and a listener for stock iPerf3 clients. The library runs in-process without a native library or external executable.
+SharpIperf is Asylum Software’s fork of [ESnet iPerf3](https://github.com/esnet/iperf). The managed .NET 8 library under [`managed/SharpIperf`](managed/SharpIperf) implements iPerf3 TCP, UDP, and native Linux SCTP testing in C#. It includes both a client for stock iPerf3 servers and a listener for stock iPerf3 clients. The library runs in-process. Linux SCTP uses the system C library to open its kernel data sockets. Applications can use SharpIperf without installing libiperf or the stock executable.
 
 ## Quick start
 

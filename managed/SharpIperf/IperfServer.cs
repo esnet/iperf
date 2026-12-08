@@ -153,8 +153,10 @@ public static class IperfServer
                 }
             }
 
-            phase.CancelAfter(settings.Bytes > 0 ? options.FixedSizeTimeout :
-                TimeSpan.FromSeconds(settings.DurationSeconds + settings.OmitSeconds) + HandshakeTimeout);
+            if (settings.Bytes > 0)
+                phase.CancelAfter(options.SessionTimeout.HasValue ? Timeout.InfiniteTimeSpan : options.FixedSizeTimeout);
+            else
+                phase.CancelAfter(TimeSpan.FromSeconds(settings.DurationSeconds + settings.OmitSeconds) + HandshakeTimeout);
             using var payload = settings.ZeroCopy && (settings.Reverse || settings.Bidirectional)
                 ? await IperfFilePayload.CreateAsync(settings.BlockSize, phase.Token).ConfigureAwait(false) : null;
             await WriteStateAsync(control, State.Start, phase.Token).ConfigureAwait(false);

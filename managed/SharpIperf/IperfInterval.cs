@@ -22,12 +22,12 @@ internal sealed class TransferCounter
         if (progress is null)
             return;
 
-        using var timer = new PeriodicTimer(period);
         try
         {
             if (warmup > TimeSpan.Zero)
                 await Task.Delay(warmup, token).ConfigureAwait(false);
 
+            using var timer = new PeriodicTimer(period);
             var previous = TimeSpan.Zero;
             long previousUpload = 0;
             long previousDownload = 0;

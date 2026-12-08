@@ -1,9 +1,9 @@
-using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using static SharpIperf.IperfProtocol;
 
 namespace SharpIperf;
 
@@ -46,24 +46,6 @@ public sealed record IperfResult(bool Reverse, IperfMeasurement Sender, IperfMea
 /// <summary>Runs managed TCP throughput tests against iPerf3 servers.</summary>
 public static class IperfClient
 {
-    private const int BlockSize = 128 * 1024;
-    private const int MaxJsonSize = 1024 * 1024;
-
-    private enum State : byte
-    {
-        Start = 1,
-        Running = 2,
-        End = 4,
-        Parameters = 9,
-        CreateStreams = 10,
-        ServerTerminated = 11,
-        ExchangeResults = 13,
-        DisplayResults = 14,
-        Done = 16,
-        AccessDenied = 255,
-        ServerError = 254
-    }
-
     /// <summary>Runs a timed TCP test and exchanges measurements with the server.</summary>
     /// <param name="options">The server endpoint and test settings.</param>
     /// <param name="cancellationToken">A token that cancels the session and closes its sockets.</param>
@@ -113,7 +95,7 @@ public static class IperfClient
             ["tcp"] = true,
             ["time"] = options.DurationSeconds,
             ["parallel"] = options.ParallelStreams,
-            ["len"] = BlockSize
+            ["len"] = DefaultBlockSize
         };
         // iPerf3 enables reverse mode when the key is present.
         if (options.Reverse)
@@ -137,29 +119,12 @@ public static class IperfClient
             await ExpectAsync(control, State.Running, token).ConfigureAwait(false);
             var local = await MeasureAsync(control, clients, options, token).ConfigureAwait(false);
 
-            await WriteJsonAsync(control, new
-            {
-                cpu_util_total = 0,
-                cpu_util_user = 0,
-                cpu_util_system = 0,
-                sender_has_retransmits = options.Reverse ? -1 : 0,
-                streams = local.Select((measurement, i) => new
-                {
-                    id = StreamId(i),
-                    bytes = measurement.Bytes,
-                    retransmits = -1,
-                    jitter = 0,
-                    errors = 0,
-                    packets = 0,
-                    start_time = 0,
-                    end_time = measurement.Duration.TotalSeconds
-                })
-            }, token).ConfigureAwait(false);
+            await WriteResultsAsync(control, local, !options.Reverse, token).ConfigureAwait(false);
 
             using var remoteJson = await ReadJsonAsync(control, token).ConfigureAwait(false);
             var result = ReadResult(remoteJson.RootElement, local, options.Reverse);
             await ExpectAsync(control, State.DisplayResults, token).ConfigureAwait(false);
-            await control.WriteAsync(new byte[] { (byte)State.Done }, token).ConfigureAwait(false);
+            await WriteStateAsync(control, State.Done, token).ConfigureAwait(false);
             // The peer closes the control connection once it has consumed IPERF_DONE.
             var trailing = new byte[1];
             if (await control.ReadAsync(trailing, token).ConfigureAwait(false) != 0)
@@ -205,7 +170,7 @@ public static class IperfClient
         var start = Stopwatch.GetTimestamp();
         var duration = Task.Delay(TimeSpan.FromSeconds(options.DurationSeconds), token);
         var transfers = clients.Select(client =>
-            TransferAsync(client.Client, options.Reverse, start, transfer.Token)).ToArray();
+            TransferAsync(client.Client, options.Reverse, start, DefaultBlockSize, transfer.Token)).ToArray();
         try
         {
             var ended = await Task.WhenAny(transfers.Cast<Task>().Append(duration)).ConfigureAwait(false);
@@ -220,7 +185,7 @@ public static class IperfClient
             if (!options.Reverse)
                 transfer.Cancel();
 
-            await control.WriteAsync(new byte[] { (byte)State.End }, token).ConfigureAwait(false);
+            await WriteStateAsync(control, State.End, token).ConfigureAwait(false);
             await ExpectAsync(control, State.ExchangeResults, token).ConfigureAwait(false);
             // Stock iPerf3 closes its data sockets at TEST_END. Drain queued reverse payload to EOF.
             if (options.Reverse)
@@ -235,39 +200,6 @@ public static class IperfClient
 
         return await Task.WhenAll(transfers).ConfigureAwait(false);
     }
-
-    private static async Task<IperfMeasurement> TransferAsync(Socket socket, bool reverse, long start,
-        CancellationToken token)
-    {
-        // Allow each parallel stream to start independently, even when socket I/O completes inline.
-        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-        var buffer = new byte[BlockSize];
-        if (!reverse)
-            Random.Shared.NextBytes(buffer);
-
-        long bytes = 0;
-        try
-        {
-            while (!token.IsCancellationRequested)
-            {
-                // Socket operations report partial transfers, including a send interrupted between writes.
-                int count = reverse
-                    ? await socket.ReceiveAsync(buffer, SocketFlags.None, token).ConfigureAwait(false)
-                    : await socket.SendAsync(buffer, SocketFlags.None, token).ConfigureAwait(false);
-                if (count == 0)
-                    break;
-                bytes += count;
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-        }
-
-        return new IperfMeasurement(bytes, Stopwatch.GetElapsedTime(start));
-    }
-
-    // Stock iPerf3 assigns IDs 1, 3, 4, ... in connection order.
-    private static int StreamId(int index) => index == 0 ? 1 : index + 2;
 
     private static IperfResult ReadResult(JsonElement json, IperfMeasurement[] local, bool reverse)
     {
@@ -324,56 +256,4 @@ public static class IperfClient
         return new IperfMeasurement(bytes, duration);
     }
 
-    private static async Task ExpectAsync(NetworkStream control, State expected, CancellationToken token)
-    {
-        var state = new byte[1];
-        await control.ReadExactlyAsync(state, token).ConfigureAwait(false);
-        var actual = (State)state[0];
-        if (actual == expected)
-            return;
-        if (actual == State.ServerError)
-        {
-            var error = new byte[8];
-            await control.ReadExactlyAsync(error, token).ConfigureAwait(false);
-            throw new IOException($"iPerf3 server error {BinaryPrimitives.ReadInt32BigEndian(error)} " +
-                $"(system error {BinaryPrimitives.ReadInt32BigEndian(error.AsSpan(4))}).");
-        }
-
-        throw new IOException(actual switch
-        {
-            State.AccessDenied => "The iPerf3 server denied the session. It may already be running a test.",
-            State.ServerTerminated => "The iPerf3 server terminated the session.",
-            _ => $"Expected iPerf3 state {expected}, received {actual}."
-        });
-    }
-
-    private static async Task WriteJsonAsync<T>(NetworkStream control, T value, CancellationToken token)
-    {
-        // Control JSON is framed with a four-byte unsigned length in network byte order.
-        var payload = JsonSerializer.SerializeToUtf8Bytes(value);
-        var length = new byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(length, payload.Length);
-        await control.WriteAsync(length, token).ConfigureAwait(false);
-        await control.WriteAsync(payload, token).ConfigureAwait(false);
-    }
-
-    private static async Task<JsonDocument> ReadJsonAsync(NetworkStream control, CancellationToken token)
-    {
-        var length = new byte[4];
-        await control.ReadExactlyAsync(length, token).ConfigureAwait(false);
-        int size = BinaryPrimitives.ReadInt32BigEndian(length);
-        if (size is < 1 or > MaxJsonSize)
-            throw new IOException($"Invalid iPerf3 JSON frame length {size}.");
-
-        var payload = new byte[size];
-        await control.ReadExactlyAsync(payload, token).ConfigureAwait(false);
-        try
-        {
-            return JsonDocument.Parse(payload);
-        }
-        catch (JsonException exception)
-        {
-            throw new IOException("The iPerf3 server returned invalid JSON.", exception);
-        }
-    }
 }

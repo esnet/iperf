@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net.Sockets;
@@ -37,6 +38,15 @@ internal static class IperfProtocol
     internal static ValueTask WriteStateAsync(NetworkStream control, State state, CancellationToken token) =>
         control.WriteAsync(new byte[] { (byte)state }, token);
 
+    internal static ValueTask WriteServerErrorAsync(NetworkStream control, int errorCode, CancellationToken token)
+    {
+        // The upstream client reads two network-order integers after SERVER_ERROR.
+        var error = new byte[9];
+        error[0] = (byte)State.ServerError;
+        BinaryPrimitives.WriteInt32BigEndian(error.AsSpan(1), errorCode);
+        return control.WriteAsync(error, token);
+    }
+
     internal static Task WriteResultsAsync(NetworkStream control, IperfMeasurement[] measurements, bool sender,
         CancellationToken token) =>
         WriteJsonAsync(control, new
@@ -44,48 +54,88 @@ internal static class IperfProtocol
             cpu_util_total = 0,
             cpu_util_user = 0,
             cpu_util_system = 0,
-            sender_has_retransmits = sender ? 0 : -1,
+            sender_has_retransmits = sender ? (measurements.Any(m => m.TcpRetransmissions.HasValue) ? 1 : 0) : -1,
             streams = measurements.Select((measurement, i) => new
             {
                 id = StreamId(i),
                 bytes = measurement.Bytes,
-                retransmits = -1,
-                jitter = 0,
-                errors = 0,
-                packets = 0,
+                retransmits = measurement.TcpRetransmissions ?? -1,
+                jitter = measurement.Udp?.Jitter.TotalSeconds ?? 0,
+                errors = measurement.Udp?.LostPackets ?? 0,
+                packets = measurement.Udp?.Packets ?? 0,
                 start_time = 0,
                 end_time = measurement.Duration.TotalSeconds
             })
         }, token);
 
     internal static async Task<IperfMeasurement> TransferAsync(Socket socket, bool receive, long start, int blockSize,
-        CancellationToken token)
+        CancellationToken token, long rate = 0, long? byteLimit = null, TimeSpan warmup = default,
+        TransferCounter? counter = null, IperfFilePayload? filePayload = null, bool trackTcp = true)
     {
-        // Allow each parallel stream to start independently, even when socket I/O completes inline.
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-        var buffer = new byte[blockSize];
-        if (!receive)
-            Random.Shared.NextBytes(buffer);
-
-        long bytes = 0;
+        // Retain one pooled buffer per stream and reuse it for the entire test.
+        byte[] rented = ArrayPool<byte>.Shared.Rent(blockSize);
+        var buffer = rented.AsMemory(0, blockSize);
+        // Bound the initial burst for a low configured rate to roughly one tenth of a second.
+        int chunkSize = !receive && rate > 0 ? (int)Math.Min(blockSize, Math.Max(1, rate / 80)) : blockSize;
+        long total = 0;
+        long measured = 0;
+        uint? baseline = !trackTcp || receive || warmup > TimeSpan.Zero ? null : IperfSocketOptions.Retransmits(socket);
+        bool omitBaselinePending = trackTcp && !receive && warmup > TimeSpan.Zero;
         try
         {
-            while (!token.IsCancellationRequested)
+            if (!receive)
+                Random.Shared.NextBytes(buffer.Span);
+            while (!token.IsCancellationRequested && (!byteLimit.HasValue || total < byteLimit.Value))
             {
-                // Socket operations report partial transfers, including a send interrupted between writes.
-                int count = receive
-                    ? await socket.ReceiveAsync(buffer, SocketFlags.None, token).ConfigureAwait(false)
-                    : await socket.SendAsync(buffer, SocketFlags.None, token).ConfigureAwait(false);
+                if (!receive)
+                    await IperfSocketOptions.PaceAsync(total, rate, start, token).ConfigureAwait(false);
+
+                int size = byteLimit is { } limit ? (int)Math.Min(chunkSize, limit - total) : chunkSize;
+                var slice = buffer[..size];
+                int count;
+                if (!receive && filePayload is not null && size == blockSize)
+                {
+                    // A full block can be sent directly from the reusable file. A short final block uses the buffer.
+                    await socket.SendFileAsync(filePayload.Path, token).ConfigureAwait(false);
+                    count = size;
+                }
+                else
+                {
+                    count = receive
+                        ? await socket.ReceiveAsync(slice, SocketFlags.None, token).ConfigureAwait(false)
+                        : await socket.SendAsync(slice, SocketFlags.None, token).ConfigureAwait(false);
+                }
                 if (count == 0)
                     break;
-                bytes += count;
+
+                total += count;
+                if (Stopwatch.GetElapsedTime(start) >= warmup)
+                {
+                    if (omitBaselinePending)
+                    {
+                        baseline = IperfSocketOptions.Retransmits(socket);
+                        omitBaselinePending = false;
+                    }
+                    measured += count;
+                    counter?.Update(measured);
+                }
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
 
-        return new IperfMeasurement(bytes, Stopwatch.GetElapsedTime(start));
+        var elapsed = Stopwatch.GetElapsedTime(start);
+        uint? final = baseline.HasValue ? IperfSocketOptions.Retransmits(socket) : null;
+        return new IperfMeasurement(measured, elapsed > warmup ? elapsed - warmup : TimeSpan.Zero)
+        {
+            TcpRetransmissions = final >= baseline ? final - baseline : null
+        };
     }
 
     // Stock iPerf3 assigns IDs 1, 3, 4, ... in connection order.

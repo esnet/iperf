@@ -8,6 +8,6 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <PackageId>SharpIperf</PackageId>
-    <Description>Managed TCP and UDP throughput client and listener compatible with iPerf3.</Description>
+    <Description>Managed TCP, UDP, and Linux SCTP throughput client and listener compatible with iPerf3.</Description>
   </PropertyGroup>
 </Project>

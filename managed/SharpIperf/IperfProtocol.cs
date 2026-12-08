@@ -70,7 +70,7 @@ internal static class IperfProtocol
 
     internal static async Task<IperfMeasurement> TransferAsync(Socket socket, bool receive, long start, int blockSize,
         CancellationToken token, long rate = 0, long? byteLimit = null, TimeSpan warmup = default,
-        TransferCounter? counter = null, IperfFilePayload? filePayload = null)
+        TransferCounter? counter = null, IperfFilePayload? filePayload = null, bool trackTcp = true)
     {
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         // Retain one pooled buffer per stream and reuse it for the entire test.
@@ -80,8 +80,8 @@ internal static class IperfProtocol
         int chunkSize = !receive && rate > 0 ? (int)Math.Min(blockSize, Math.Max(1, rate / 80)) : blockSize;
         long total = 0;
         long measured = 0;
-        uint? baseline = receive || warmup > TimeSpan.Zero ? null : IperfSocketOptions.Retransmits(socket);
-        bool omitBaselinePending = !receive && warmup > TimeSpan.Zero;
+        uint? baseline = !trackTcp || receive || warmup > TimeSpan.Zero ? null : IperfSocketOptions.Retransmits(socket);
+        bool omitBaselinePending = trackTcp && !receive && warmup > TimeSpan.Zero;
         try
         {
             if (!receive)

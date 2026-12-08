@@ -1,8 +1,8 @@
 # SharpIperf
 
-SharpIperf is a managed .NET 8 TCP and UDP throughput client and listener that interoperate with stock iPerf3. It opens the control and data sockets directly from C# and uses the iPerf3 wire protocol. It requires no native library or external executable at runtime.
+SharpIperf is a managed .NET 8 TCP, UDP, and Linux SCTP throughput client and listener that interoperate with stock iPerf3. It opens the control and data sockets directly from C# and uses the iPerf3 wire protocol. It requires no native library or external executable at runtime.
 
-The client and listener support timed TCP and UDP tests over IPv4 and IPv6. TCP supports parallel streams, upload, reverse download, and simultaneous bidirectional testing. UDP supports one stream in either direction with a configurable target rate and datagram length. Both transports support cancellation and optional RSA-OAEP credential authentication. The default port is 5201. iPerf2 is outside this library’s scope.
+The client and listener support timed TCP and UDP tests over IPv4 and IPv6. TCP supports parallel streams, upload, reverse download, and simultaneous bidirectional testing. UDP supports one stream in either direction with a configurable target rate and datagram length. All transports support cancellation and optional RSA-OAEP credential authentication. The default port is 5201. iPerf2 is outside this library’s scope.
 
 ## Use from C#
 
@@ -79,9 +79,36 @@ The listener serves one session at a time. Bind an explicit LAN address for remo
 | DSCP and traffic class | Set the six-bit `Dscp` codepoint. The IPv4 option uses the platform socket API. IPv4 and IPv6 were verified on Linux. |
 | TCP MSS | Set `TcpMaximumSegmentSize` to request Linux `TCP_MAXSEG` on the local socket and send the iPerf3 MSS option to the peer. |
 | Zero-copy TCP | Set `UseZeroCopy` on Linux, or use `-Z` with a stock client. Managed senders reuse a bounded temporary file for full blocks via `Socket.SendFileAsync`. A short final block uses the pooled managed buffer. Regular TCP transfers also reuse pooled buffers. |
-| SCTP | Pending. This QA host cannot open SCTP sockets. |
+| SCTP | Set `Sctp = true` on Linux with SCTP enabled in the kernel. Use `SctpBlockSize` to configure SCTP block length. |
 
 Fixed-size and warm-up omission currently apply to TCP. UDP supports one stream per test.
+
+## SCTP on Linux
+
+SCTP uses a TCP control connection and native SCTP data sockets on the same numeric port. Both peers need kernel SCTP support. Stock iPerf3 also needs a build that lists SCTP in its `iperf3 -v` output. Follow the host's module policy to enable SCTP if necessary.
+
+```csharp
+var sctp = await IperfClient.RunAsync(new IperfOptions("127.0.0.1")
+{
+    Sctp = true,
+    SctpBlockSize = 32 * 1024,
+    Bidirectional = true,
+    ParallelStreams = 2
+}, cancellationToken);
+```
+
+The managed listener accepts SCTP on an SCTP-enabled Linux host through the existing listener API. SCTP supports timed forward, reverse, and simultaneous bidirectional tests with parallel associations. The managed API uses one SCTP association per data stream and does not expose multihoming.
+
+Run the SCTP smoke tests on a Linux host or VM with native SCTP enabled:
+
+```sh
+iperf3 -s -B 127.0.0.1 -p 5201
+# In a second terminal
+dotnet run --project managed/InteropSmoke -c Release -- --sctp-client 127.0.0.1 5201
+dotnet run --project managed/InteropSmoke -c Release -- --sctp-listener 127.0.0.1 5202 iperf3
+```
+
+Repeat with `::1` for IPv6. Both pairings passed with stock iPerf3 3.20 and Debian Linux kernel `6.12.117+deb13-amd64` in a VM.
 
 ## Authentication
 

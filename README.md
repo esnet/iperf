@@ -1,6 +1,6 @@
 # SharpIperf
 
-SharpIperf is Asylum Software’s fork of [ESnet iPerf3](https://github.com/esnet/iperf). The managed .NET 8 library under [`managed/SharpIperf`](managed/SharpIperf) implements iPerf3 TCP and UDP testing in C#. It includes both a client for stock iPerf3 servers and a listener for stock iPerf3 clients. The library runs in-process without a native library or external executable.
+SharpIperf is Asylum Software’s fork of [ESnet iPerf3](https://github.com/esnet/iperf). The managed .NET 8 library under [`managed/SharpIperf`](managed/SharpIperf) implements iPerf3 TCP, UDP, and native Linux SCTP testing in C#. It includes both a client for stock iPerf3 servers and a listener for stock iPerf3 clients. The library runs in-process without a native library or external executable.
 
 ## Quick start
 
@@ -17,13 +17,13 @@ dotnet build managed/SharpIperf -c Release
 
 Set `Reverse = true` on the managed client options or pass `-R` to a stock client for download. Use `Bidirectional = true` or `--bidir` for simultaneous TCP upload and download. Use `Udp = true` or `-u` for UDP. The listener accepts one session at a time and supports optional RSA-OAEP credential authentication. UDP supports one stream in either direction. TCP supports parallel streams in each direction. Both transports work over IPv4 and IPv6.
 
-The library also offers live intervals, fixed-size TCP tests, pacing, configurable socket buffers and block sizes, TCP warm-up omission, local binding, and connection and session deadlines. Linux adds TCP retransmit counters, interface-name binding, IPv6 traffic class, MSS, and a file-backed zero-copy send path. See the [managed library guide](managed/README.md) for platform details, examples, and QA commands. SCTP support is pending.
+The library also offers live intervals, fixed-size TCP tests, pacing, configurable socket buffers and block sizes, TCP warm-up omission, local binding, and connection and session deadlines. Linux adds TCP retransmit counters, interface-name binding, IPv6 traffic class, MSS, and a file-backed zero-copy send path. See the [managed library guide](managed/README.md) for platform details, examples, and QA commands. SCTP uses native Linux data sockets when the kernel has SCTP enabled. Set `Sctp = true` or pass `--sctp` to a stock client.
 
 ## Verification
 
 | Check | Verified coverage |
 | --- | --- |
-| Stock iPerf3 3.20 interoperability | Linux IPv4 and IPv6 loopback. Stock client against managed listener and managed client against stock server. TCP upload and reverse download with one and four streams, simultaneous TCP in both directions, and single-stream UDP upload and reverse download. Authentication accepted valid credentials and rejected missing and incorrect credentials. Advanced QA also covered fixed-size TCP, pacing, warm-up, intervals, socket tuning, Linux zero-copy transfers, and deadlines. |
+| Stock iPerf3 3.20 interoperability | Linux IPv4 and IPv6 loopback. Stock client against managed listener and managed client against stock server. TCP upload and reverse download with one and four streams, simultaneous TCP in both directions, and single-stream UDP upload and reverse download. Authentication accepted valid credentials and rejected missing and incorrect credentials. An SCTP-enabled Debian VM passed all 12 SCTP cases, covering forward, reverse, and parallel bidirectional tests over IPv4 and IPv6 in both pairings. Advanced QA also covered fixed-size TCP, pacing, warm-up, intervals, socket tuning, Linux zero-copy transfers, and deadlines. |
 | Release builds | Windows, Linux, macOS, and FreeBSD targets on x64 and Arm64. Runtime interoperability was exercised on Linux. |
 | Code quality | Roslyn analyzer and formatting checks, warnings treated as errors, and XML documentation for the public library API. |
 

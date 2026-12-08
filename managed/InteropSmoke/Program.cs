@@ -7,6 +7,19 @@ using System.Text;
 using System.Text.Json;
 using SharpIperf;
 
+if (args.Length >= 3 && args[0] is "--sctp-client" or "--sctp-listener")
+{
+    var address = IPAddress.Parse(args[1]);
+    int sctpPort = int.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture);
+    if (args[0] == "--sctp-client" && args.Length == 3)
+        await TestSctpClientAsync(address, sctpPort);
+    else if (args[0] == "--sctp-listener" && args.Length == 4)
+        await TestSctpListenerAsync(address, sctpPort, args[3]);
+    else
+        throw new ArgumentException("Supply a bind IP, port, and the stock executable for --sctp-listener.");
+    return;
+}
+
 if (args.Length is < 2 or > 3 || !int.TryParse(args[1], out int port))
     throw new ArgumentException("Supply a hostname and port. To test the managed listener, supply a bind IP and the stock executable as the third argument.");
 
@@ -305,6 +318,72 @@ static async Task TestAuthenticatedListenerAsync(IPAddress address, int port, st
     }
 }
 
+
+static async Task TestSctpClientAsync(IPAddress address, int port)
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    var options = new IperfOptions(address.ToString())
+    {
+        Port = port,
+        Sctp = true,
+        DurationSeconds = 1,
+        SctpBlockSize = 32768
+    };
+
+    foreach (var (reverse, both, streams) in new[] { (false, false, 1), (true, false, 1), (false, true, 2) })
+    {
+        var result = await IperfClient.RunAsync(options with
+        {
+            Reverse = reverse,
+            Bidirectional = both,
+            ParallelStreams = streams
+        }, deadline.Token);
+        if (result.Streams.Count != streams * (both ? 2 : 1) ||
+            result.Streams.Count(stream => stream.Reverse) != (reverse || both ? streams : 0) ||
+            result.Streams.Any(stream => stream.Sender.Bytes <= 0 || stream.Receiver.Bytes <= 0 ||
+                stream.Sender.TcpRetransmissions.HasValue || stream.Receiver.TcpRetransmissions.HasValue))
+            throw new InvalidOperationException($"Inconsistent managed SCTP results: {result}.");
+
+        Console.WriteLine($"Managed SCTP client to stock listener {address}: " +
+            $"{(both ? "parallel bidirectional" : reverse ? "reverse" : "forward")} passed.");
+    }
+}
+
+static async Task TestSctpListenerAsync(IPAddress address, int port, string executable)
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    var server = IperfServer.ListenAsync(new IPEndPoint(address, port), deadline.Token);
+    try
+    {
+        if (server.IsCompleted)
+            await server;
+        foreach (var (reverse, both, streams) in new[] { (false, false, 1), (true, false, 1), (false, true, 2) })
+        {
+            var options = new List<string> { "--sctp", "-l", "32K", "-P",
+                streams.ToString(System.Globalization.CultureInfo.InvariantCulture) };
+            if (reverse)
+                options.Add("-R");
+            if (both)
+                options.Add("--bidir");
+            using var json = await RunStockClientAsync(executable, address, port, options, true, deadline.Token);
+            var end = json.RootElement.GetProperty("end");
+            if (end.GetProperty("streams").GetArrayLength() != streams * (both ? 2 : 1) ||
+                end.GetProperty("sum_sent").GetProperty("bytes").GetInt64() <= 0 ||
+                end.GetProperty("sum_received").GetProperty("bytes").GetInt64() <= 0 ||
+                (both && (end.GetProperty("sum_sent_bidir_reverse").GetProperty("bytes").GetInt64() <= 0 ||
+                    end.GetProperty("sum_received_bidir_reverse").GetProperty("bytes").GetInt64() <= 0)))
+                throw new InvalidOperationException($"Inconsistent stock SCTP results: {end}.");
+
+            Console.WriteLine($"Stock SCTP client to managed listener {address}: " +
+                $"{(both ? "parallel bidirectional" : reverse ? "reverse" : "forward")} passed.");
+        }
+    }
+    finally
+    {
+        deadline.Cancel();
+        await server;
+    }
+}
 
 static async Task<JsonDocument> RunStockClientAsync(string executable, IPAddress address, int port,
     IEnumerable<string> options, bool expectSuccess, CancellationToken token, string? password = null)

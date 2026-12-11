@@ -322,7 +322,7 @@ int
 iperf_handle_message_client(struct iperf_test *test)
 {
     int rval;
-    int32_t err;
+    int32_t err = 0;
 
     if (NULL == test)
     {
@@ -409,12 +409,12 @@ iperf_handle_message_client(struct iperf_test *test)
             i_errno = IEACCESSDENIED;
             return -1;
         case SERVER_ERROR:
-            if (Nread(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp) < 0) {
+            if (Nread(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp) != (int) sizeof(err)) {
                 i_errno = IECTRLREAD;
                 return -1;
             }
 	    i_errno = ntohl(err);
-            if (Nread(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp) < 0) {
+            if (Nread(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp) != (int) sizeof(err)) {
                 i_errno = IECTRLREAD;
                 return -1;
             }

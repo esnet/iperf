@@ -14,6 +14,8 @@
  *                  손실 검사   : receiver 손실 <= --max-loss
  *                  수신률 검사 : 수신 처리량 >= 송신률 × (1 − 손실률) × 0.95
  *                  실제 송신률이 목표의 ±5% 밖이면 HOLD (속도를 못 냈으니 판정 보류)
+ *                  시험 중 CPU steal이 5%를 넘으면 그 시험을 최대 2번 다시 하고,
+ *                  그래도 높으면 HOLD (VM이 멈췄다 몰아 보내 손실이 생길 수 있어 판정 보류)
  *   4. 선택      : PASS 후보 중 수신 처리량 중앙값이 가장 큰 것
  */
 #include <stdio.h>
@@ -35,10 +37,17 @@
 #define SEARCH_STOP_FRAC  0.05  /* 이분 탐색 종료: 합격·불합격 차이 <= 상한의 5% */
 #define SEARCH_PAUSE_SEC  1     /* 시험 사이 대기: 이전 시험의 큐·서버 정리가 끝나게 (RFC 2544도 대기 권장) */
 #define SEARCH_RETRIES    2     /* 시험 실패(연결 오류 등) 시 재시도 횟수 */
+#define SEARCH_STEAL_MAX  0.05  /* 시험 중 CPU steal 비율 상한. 50회 실험에서 5% 넘은 시험은 모두 손실 발생 */
+#define SEARCH_STEAL_RETRIES 2  /* steal이 높은 시험을 다시 하는 횟수 */
 
 enum { VERDICT_PASS, VERDICT_FAIL, VERDICT_HOLD };
-/* FAIL 이유 — loss: 손실률 초과 / rate: 손실로 설명 안 되게 수신이 모자람 (큐에 쌓임) */
-enum { REASON_NONE, REASON_LOSS, REASON_RATE };
+/*
+ *   FAIL·HOLD 이유
+ *   loss  : 손실률 초과 (FAIL)
+ *   rate  : 손실로 설명 안 되게 수신이 모자람, 큐에 쌓임 (FAIL)
+ *   steal : 시험 중 VM이 CPU를 빼앗겨 측정을 믿을 수 없음 (HOLD)
+ */
+enum { REASON_NONE, REASON_LOSS, REASON_RATE, REASON_STEAL };
 
 /*
  *   후보 속도 하나의 시험 결과
@@ -48,7 +57,8 @@ enum { REASON_NONE, REASON_LOSS, REASON_RATE };
  *   received : 시험별 수신 처리량 (bit/s)
  *   loss     : 시험별 receiver 손실률 (%)
  *   verdict  : PASS / FAIL / HOLD
- *   reason   : FAIL 이유 (REASON_LOSS / REASON_RATE)
+ *   steal    : 시험별 CPU steal 비율 (0~1, 읽을 수 없으면 0)
+ *   reason   : FAIL·HOLD 이유 (REASON_LOSS / REASON_RATE / REASON_STEAL)
  *   median   : received의 중앙값 (PASS일 때만 의미 있음)
  */
 struct search_cand {
@@ -57,6 +67,7 @@ struct search_cand {
     double sent[SEARCH_RUNS];
     double received[SEARCH_RUNS];
     double loss[SEARCH_RUNS];
+    double steal[SEARCH_RUNS];
     int    verdict;
     int    reason;
     double median;
@@ -145,24 +156,63 @@ search_run_once(int argc, char **argv, double target,
 }
 
 /*
+ *   /proc/stat 첫 줄(전체 CPU 합계)에서 steal 틱과 전체 틱을 읽는다.
+ *   steal : 하이퍼바이저가 다른 VM에 CPU를 줘서 이 VM이 기다린 시간
+ *   return : 성공 0, 읽을 수 없으면 -1 (리눅스가 아니면 항상 -1 → steal 검사 생략)
+ */
+static int
+search_cpu_ticks(unsigned long long *steal, unsigned long long *total)
+{
+#ifdef __linux__
+    unsigned long long v[8];   /* user nice system idle iowait irq softirq steal */
+    FILE *f;
+    int n, k;
+
+    if ((f = fopen("/proc/stat", "r")) == NULL)
+        return -1;
+    n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+               &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+    fclose(f);
+    if (n != 8)
+        return -1;
+    *steal = v[7];
+    for (*total = 0, k = 0; k < 8; k++)
+        *total += v[k];
+    return 0;
+#else
+    (void) steal;
+    (void) total;
+    return -1;
+#endif
+}
+
+/*
  *   시험 1회를 실행하되, 실패하면 잠시 쉬고 SEARCH_RETRIES번까지 다시 시도한다.
+ *   steal에는 시험 구간의 CPU steal 비율(0~1)을 돌려준다.
  *   병목 아래에서 연속으로 연결하면 가끔 연결 단계 오류가 나는데,
  *   탐색 전체를 멈추기보다 그 시험만 다시 하는 편이 낫다.
  *   두 번째 시험부터는 시작 전에 SEARCH_PAUSE_SEC초 쉰다.
  */
 static int
 search_run_retry(struct iperf_test *test, int argc, char **argv, double target,
-                 double *sent, double *received, double *loss)
+                 double *sent, double *received, double *loss, double *steal)
 {
     static int first = 1;
-    int attempt;
+    int attempt, have;
+    unsigned long long st0, tot0, st1, tot1;
 
     for (attempt = 0; ; attempt++) {
         if (!first)
             sleep(SEARCH_PAUSE_SEC);
         first = 0;
-        if (search_run_once(argc, argv, target, sent, received, loss) == 0)
+        /* steal은 대기 시간을 빼고 시험 구간만 잰다 */
+        have = (search_cpu_ticks(&st0, &tot0) == 0);
+        if (search_run_once(argc, argv, target, sent, received, loss) == 0) {
+            *steal = 0;
+            if (have && search_cpu_ticks(&st1, &tot1) == 0 && tot1 > tot0)
+                *steal = (double) (st1 - st0) / (double) (tot1 - tot0);
             return 0;
+        }
         if (attempt >= SEARCH_RETRIES)
             return -1;
         iperf_err(test, "search trial at %.2f Mbit/s failed (%s), retrying",
@@ -177,13 +227,22 @@ search_run_retry(struct iperf_test *test, int argc, char **argv, double target,
 static int
 search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_cand *c)
 {
-    int i;
+    int i, s;
 
     c->verdict = VERDICT_PASS;
     for (i = 0; i < SEARCH_RUNS; i++) {
-        if (search_run_retry(test, argc, argv, c->target,
-                             &c->sent[i], &c->received[i], &c->loss[i]) < 0)
-            return -1;
+        /* steal이 높았던 시험은 결과를 버리고 SEARCH_STEAL_RETRIES번까지 다시 한다 */
+        for (s = 0; ; s++) {
+            if (search_run_retry(test, argc, argv, c->target, &c->sent[i],
+                                 &c->received[i], &c->loss[i], &c->steal[i]) < 0)
+                return -1;
+            if (c->steal[i] <= SEARCH_STEAL_MAX || s >= SEARCH_STEAL_RETRIES)
+                break;
+            if (!test->json_output)
+                iperf_printf(test, "target %7.2f Mbit/s  %d/%d  CPU steal %.1f%% > %d%%, repeating\n",
+                             c->target / 1e6, i + 1, SEARCH_RUNS, c->steal[i] * 100,
+                             (int) (SEARCH_STEAL_MAX * 100));
+        }
         c->runs = i + 1;
         if (!test->json_output)
             iperf_printf(test, "target %7.2f Mbit/s  %d/%d  sent %7.2f  received %7.2f  loss %.2f%%\n",
@@ -192,6 +251,11 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
         if (c->sent[i] < c->target * (1 - SEARCH_RATE_TOL) ||
             c->sent[i] > c->target * (1 + SEARCH_RATE_TOL)) {
             c->verdict = VERDICT_HOLD;
+            break;
+        }
+        if (c->steal[i] > SEARCH_STEAL_MAX) {
+            c->verdict = VERDICT_HOLD;
+            c->reason = REASON_STEAL;
             break;
         }
         if (c->loss[i] > test->max_loss) {
@@ -221,6 +285,9 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
         else if (c->reason == REASON_RATE)
             iperf_printf(test, "  FAIL  received %.2f Mbit/s, below sent minus loss by more than %d%% (rate)\n",
                          c->received[c->runs - 1] / 1e6, (int) (SEARCH_RATE_TOL * 100));
+        else if (c->reason == REASON_STEAL)
+            iperf_printf(test, "  HOLD  CPU steal %.1f%% > %d%% in every attempt (steal)\n",
+                         c->steal[c->runs - 1] * 100, (int) (SEARCH_STEAL_MAX * 100));
         else
             iperf_printf(test, "  HOLD  sent rate not within %d%% of target\n", (int) (SEARCH_RATE_TOL * 100));
         iflush(test);
@@ -246,11 +313,14 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
         cJSON_AddStringToObject(jc, "verdict", names[c[i].verdict]);
         if (c[i].verdict == VERDICT_FAIL)
             cJSON_AddStringToObject(jc, "fail_reason", c[i].reason == REASON_LOSS ? "loss" : "rate");
+        if (c[i].verdict == VERDICT_HOLD)
+            cJSON_AddStringToObject(jc, "hold_reason", c[i].reason == REASON_STEAL ? "steal" : "sent_rate");
         for (k = 0; k < c[i].runs; k++) {
             cJSON *jr = cJSON_CreateObject();
             cJSON_AddNumberToObject(jr, "sent_bits_per_second", c[i].sent[k]);
             cJSON_AddNumberToObject(jr, "received_bits_per_second", c[i].received[k]);
             cJSON_AddNumberToObject(jr, "lost_percent", c[i].loss[k]);
+            cJSON_AddNumberToObject(jr, "steal_percent", c[i].steal[k] * 100);
             cJSON_AddItemToArray(runs, jr);
         }
         cJSON_AddItemToObject(jc, "runs", runs);

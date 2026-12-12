@@ -7,9 +7,12 @@
  *
  * 절차
  *   1. 후보      : --max-bitrate의 25·50·75·100%를 각 SEARCH_RUNS회 시험
- *   2. 경계 보강 : 합격 최고 후보와 그 바로 위 후보의 중간 속도를 시험
- *                  (25%부터 실패하면 그 절반을 시험)
- *   3. 판정      : SEARCH_RUNS회 모두 receiver 손실 <= --max-loss 이면 PASS.
+ *   2. 경계 보강 : 합격 최고 속도와 그 위 불합격 속도 사이를 이분 탐색.
+ *                  두 값의 차이가 상한의 5% 이하가 되면 멈춘다
+ *                  (25%부터 실패하면 0~25% 사이를 탐색)
+ *   3. 판정      : SEARCH_RUNS회 모두 아래 두 검사를 통과하면 PASS.
+ *                  손실 검사   : receiver 손실 <= --max-loss
+ *                  수신률 검사 : 수신 처리량 >= 송신률 × (1 − 손실률) × 0.95
  *                  실제 송신률이 목표의 ±5% 밖이면 HOLD (속도를 못 냈으니 판정 보류)
  *   4. 선택      : PASS 후보 중 수신 처리량 중앙값이 가장 큰 것
  */
@@ -27,12 +30,15 @@
 #include "cjson.h"
 
 #define SEARCH_RUNS       3     /* 후보 하나당 시험 횟수 */
-#define SEARCH_MAX_CANDS  8     /* 후보 4개 + 경계 보강 여유 */
-#define SEARCH_RATE_TOL   0.05  /* 송신률 허용 오차 ±5% */
+#define SEARCH_MAX_CANDS  12    /* 후보 4개 + 이분 탐색 여유 (보통 3단계면 끝남) */
+#define SEARCH_RATE_TOL   0.05  /* 송신률·수신률 허용 오차 5% */
+#define SEARCH_STOP_FRAC  0.05  /* 이분 탐색 종료: 합격·불합격 차이 <= 상한의 5% */
 #define SEARCH_PAUSE_SEC  1     /* 시험 사이 대기: 이전 시험의 큐·서버 정리가 끝나게 (RFC 2544도 대기 권장) */
 #define SEARCH_RETRIES    2     /* 시험 실패(연결 오류 등) 시 재시도 횟수 */
 
 enum { VERDICT_PASS, VERDICT_FAIL, VERDICT_HOLD };
+/* FAIL 이유 — loss: 손실률 초과 / rate: 손실로 설명 안 되게 수신이 모자람 (큐에 쌓임) */
+enum { REASON_NONE, REASON_LOSS, REASON_RATE };
 
 /*
  *   후보 속도 하나의 시험 결과
@@ -41,6 +47,8 @@ enum { VERDICT_PASS, VERDICT_FAIL, VERDICT_HOLD };
  *   sent     : 시험별 실제 송신률 (bit/s)
  *   received : 시험별 수신 처리량 (bit/s)
  *   loss     : 시험별 receiver 손실률 (%)
+ *   verdict  : PASS / FAIL / HOLD
+ *   reason   : FAIL 이유 (REASON_LOSS / REASON_RATE)
  *   median   : received의 중앙값 (PASS일 때만 의미 있음)
  */
 struct search_cand {
@@ -50,6 +58,7 @@ struct search_cand {
     double received[SEARCH_RUNS];
     double loss[SEARCH_RUNS];
     int    verdict;
+    int    reason;
     double median;
 };
 
@@ -187,6 +196,17 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
         }
         if (c->loss[i] > test->max_loss) {
             c->verdict = VERDICT_FAIL;
+            c->reason = REASON_LOSS;
+            break;
+        }
+        /*
+         *   수신률 검사: 손실이 p%면 수신은 송신 × (1 − p/100) 근처여야 정상.
+         *   그보다 5% 넘게 모자라면, 버려지지 않은 초과분이 병목 큐에 쌓여
+         *   늦게 도착했다는 뜻이다 (짧은 시험에서 손실 0%로 보이는 오판정 방지).
+         */
+        if (c->received[i] < c->sent[i] * (1 - c->loss[i] / 100) * (1 - SEARCH_RATE_TOL)) {
+            c->verdict = VERDICT_FAIL;
+            c->reason = REASON_RATE;
             break;
         }
     }
@@ -196,8 +216,11 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
     if (!test->json_output) {
         if (c->verdict == VERDICT_PASS)
             iperf_printf(test, "  PASS  median received %.2f Mbit/s\n", c->median / 1e6);
-        else if (c->verdict == VERDICT_FAIL)
-            iperf_printf(test, "  FAIL  loss %.2f%% > %g%%\n", c->loss[c->runs - 1], test->max_loss);
+        else if (c->reason == REASON_LOSS)
+            iperf_printf(test, "  FAIL  loss %.2f%% > %g%% (loss)\n", c->loss[c->runs - 1], test->max_loss);
+        else if (c->reason == REASON_RATE)
+            iperf_printf(test, "  FAIL  received %.2f Mbit/s, below sent minus loss by more than %d%% (rate)\n",
+                         c->received[c->runs - 1] / 1e6, (int) (SEARCH_RATE_TOL * 100));
         else
             iperf_printf(test, "  HOLD  sent rate not within %d%% of target\n", (int) (SEARCH_RATE_TOL * 100));
         iflush(test);
@@ -221,6 +244,8 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
         cJSON *jc = cJSON_CreateObject(), *runs = cJSON_CreateArray();
         cJSON_AddNumberToObject(jc, "target_bits_per_second", c[i].target);
         cJSON_AddStringToObject(jc, "verdict", names[c[i].verdict]);
+        if (c[i].verdict == VERDICT_FAIL)
+            cJSON_AddStringToObject(jc, "fail_reason", c[i].reason == REASON_LOSS ? "loss" : "rate");
         for (k = 0; k < c[i].runs; k++) {
             cJSON *jr = cJSON_CreateObject();
             cJSON_AddNumberToObject(jr, "sent_bits_per_second", c[i].sent[k]);
@@ -255,6 +280,7 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
     struct search_cand c[SEARCH_MAX_CANDS];
     int n = 0, i, best = -1, top_pass = -1;
     double max = (double) test->max_bitrate;
+    double lo, hi;
 
     memset(c, 0, sizeof(c));
 
@@ -266,18 +292,28 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
         n++;
     }
 
-    /* 2. 경계 보강: 합격 최고 후보 위의 칸을 반으로 나눠 한 번 더 시험 */
+    /*
+     *   2. 경계 보강 (이분 탐색)
+     *   lo : 합격한 가장 높은 속도 (없으면 0)
+     *   hi : lo 바로 위 후보 (불합격 또는 보류). 100%까지 합격이면 탐색 불필요
+     *   중간 속도가 합격하면 lo를, 아니면 hi를 끌어와 구간을 반씩 줄인다.
+     */
     for (i = 0; i < 4; i++)
         if (c[i].verdict == VERDICT_PASS)
             top_pass = i;
-    if (top_pass < 0)
-        c[n].target = c[0].target / 2;                               /* 25%부터 실패 → 12.5% */
-    else if (top_pass < 3)
-        c[n].target = (c[top_pass].target + c[top_pass + 1].target) / 2;
     if (top_pass < 3) {
-        if (search_test_cand(test, argc, argv, &c[n]) < 0)
-            return -1;
-        n++;
+        lo = (top_pass < 0) ? 0 : c[top_pass].target;
+        hi = c[top_pass + 1].target;
+        while (hi - lo > max * SEARCH_STOP_FRAC && n < SEARCH_MAX_CANDS) {
+            c[n].target = (lo + hi) / 2;
+            if (search_test_cand(test, argc, argv, &c[n]) < 0)
+                return -1;
+            if (c[n].verdict == VERDICT_PASS)
+                lo = c[n].target;
+            else
+                hi = c[n].target;
+            n++;
+        }
     }
 
     /* 3. 선택: PASS 후보 중 수신 처리량 중앙값 최대 */

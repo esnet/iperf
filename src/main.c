@@ -49,7 +49,8 @@
 #include "units.h"
 
 
-static int run(struct iperf_test *test);
+/* argc, argv : --search가 시험마다 옵션을 다시 파싱할 때 쓴다 */
+static int run(struct iperf_test *test, int argc, char **argv);
 
 
 /**************************************************************************/
@@ -122,7 +123,7 @@ main(int argc, char **argv)
         exit(1);
     }
 
-    if (run(test) < 0)
+    if (run(test, argc, argv) < 0)
         iperf_errexit(test, "error - %s", iperf_strerror(i_errno));
 
     iperf_free_test(test);
@@ -143,7 +144,7 @@ sigend_handler(int sig)
 
 /**************************************************************************/
 static int
-run(struct iperf_test *test)
+run(struct iperf_test *test, int argc, char **argv)
 {
     /* Termination signals. */
     iperf_catch_sigend(sigend_handler);
@@ -201,7 +202,7 @@ run(struct iperf_test *test)
 	    }
 	    /* --search이면 시험 1회 대신 속도 탐색(시험 여러 번)을 실행 */
 	    if (test->search) {
-		if (iperf_search_run(test) < 0)
+		if (iperf_search_run(test, argc, argv) < 0)
 		    iperf_errexit(test, "error - %s", iperf_strerror(i_errno));
 	    } else if (iperf_run_client(test) < 0)
 		iperf_errexit(test, "error - %s", iperf_strerror(i_errno));

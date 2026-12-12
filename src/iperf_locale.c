@@ -190,8 +190,11 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
                            "  -R, --reverse             run in reverse mode (server sends, client receives)\n"
                            "  --bidir                   run in bidirectional mode.\n"
                            "                            Client and server send and receive data.\n"
-                           /* --max-loss 도움말 (TODO: 속도 탐색 기능 완성 후 합격 기준 설명 추가 예정) */
+                           /* --max-loss 도움말: 탐색의 합격 기준(손실률 이하 PASS, 초과 FAIL)까지 설명 */
                            "  --max-loss #              UDP only: maximum acceptable packet loss (%%).\n"
+                           "                            Used as the pass criterion for rate search:\n"
+                           "                            a rate passes if its loss is at or below #,\n"
+                           "                            and fails if it is above.\n"
                            /* --search, --max-bitrate 도움말 */
                            "  --search                  UDP only: search for the highest bitrate that meets\n"
                            "                            --max-loss (requires --max-loss and --max-bitrate)\n"

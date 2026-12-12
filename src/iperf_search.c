@@ -4,8 +4,19 @@
  * 목표 속도를 바꿔 가며 시험을 여러 번 실행하고, --max-loss를 만족하는
  * 가장 높은 속도를 고른다 (RFC 2544 처리량 시험 절차).
  * 서버는 시험마다 새 연결을 받는 일반 UDP 시험으로 처리하므로 서버 수정이 필요 없다.
+ *
+ * 절차
+ *   1. 후보      : --max-bitrate의 25·50·75·100%를 각 SEARCH_RUNS회 시험
+ *   2. 경계 보강 : 합격 최고 후보와 그 바로 위 후보의 중간 속도를 시험
+ *                  (25%부터 실패하면 그 절반을 시험)
+ *   3. 판정      : SEARCH_RUNS회 모두 receiver 손실 <= --max-loss 이면 PASS.
+ *                  실제 송신률이 목표의 ±5% 밖이면 HOLD (속도를 못 냈으니 판정 보류)
+ *   4. 선택      : PASS 후보 중 수신 처리량 중앙값이 가장 큰 것
  */
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "iperf_config.h"
 
@@ -13,10 +24,275 @@
 #include "iperf.h"
 #include "iperf_api.h"
 #include "iperf_search.h"
+#include "cjson.h"
+
+#define SEARCH_RUNS       3     /* 후보 하나당 시험 횟수 */
+#define SEARCH_MAX_CANDS  8     /* 후보 4개 + 경계 보강 여유 */
+#define SEARCH_RATE_TOL   0.05  /* 송신률 허용 오차 ±5% */
+#define SEARCH_PAUSE_SEC  1     /* 시험 사이 대기: 이전 시험의 큐·서버 정리가 끝나게 (RFC 2544도 대기 권장) */
+#define SEARCH_RETRIES    2     /* 시험 실패(연결 오류 등) 시 재시도 횟수 */
+
+enum { VERDICT_PASS, VERDICT_FAIL, VERDICT_HOLD };
+
+/*
+ *   후보 속도 하나의 시험 결과
+ *   target   : 목표 송신률 (bit/s, 전체 스트림 합)
+ *   runs     : 실제로 실행한 시험 수 (FAIL/HOLD면 그 시점에서 멈춤)
+ *   sent     : 시험별 실제 송신률 (bit/s)
+ *   received : 시험별 수신 처리량 (bit/s)
+ *   loss     : 시험별 receiver 손실률 (%)
+ *   median   : received의 중앙값 (PASS일 때만 의미 있음)
+ */
+struct search_cand {
+    double target;
+    int    runs;
+    double sent[SEARCH_RUNS];
+    double received[SEARCH_RUNS];
+    double loss[SEARCH_RUNS];
+    int    verdict;
+    double median;
+};
+
+/* 시험용 test의 JSON을 화면에 찍지 않게 하는 callback (결과는 json_output_string에 남음) */
+static void
+search_json_quiet(struct iperf_test *t, char *json)
+{
+    (void) t;
+    (void) json;
+}
+
+static int
+cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *) a, y = *(const double *) b;
+    return (x > y) - (x < y);
+}
+
+static double
+median3(const double *v, int n)
+{
+    double s[SEARCH_RUNS];
+
+    memcpy(s, v, n * sizeof(double));
+    qsort(s, n, sizeof(double), cmp_double);
+    return (n % 2) ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+}
+
+/*
+ *   목표 속도 target으로 일반 UDP 시험을 1회 실행하고 결과를 읽는다.
+ *   test 구조체는 시험 1회용이라(서버용 iperf_reset_test는 클라이언트 설정까지 지움)
+ *   매번 새 test를 만들고 같은 argv로 옵션을 다시 파싱한다.
+ *   argc, argv : main()이 받은 명령줄 그대로
+ *   sent, received, loss : 출력. iperf 자체 JSON 요약(end.sum_sent / sum_received)에서 읽는다.
+ *                  sum_received는 수신 측 값이라 -R이어도 손실 기준이 맞다.
+ *   return : 성공 0, 실패 -1 (i_errno 설정)
+ */
+static int
+search_run_once(int argc, char **argv, double target,
+                double *sent, double *received, double *loss)
+{
+    struct iperf_test *t;
+    cJSON *top, *end, *s, *r, *v;
+    int rc = -1;
+
+    if ((t = iperf_new_test()) == NULL)
+        return -1;
+    iperf_defaults(t);
+    if (iperf_parse_arguments(t, argc, argv) < 0)
+        goto out;
+
+    /* -b는 스트림 하나의 속도이므로, 목표(합계)를 -P 스트림 수로 나눈다 */
+    t->settings->rate = (iperf_size_t) (target / t->num_streams);
+    t->search = 0;
+    /* 결과를 JSON으로 받기 위해 켜고, 화면 출력은 callback으로 막는다 */
+    t->json_output = 1;
+    t->json_stream = 0;
+    iperf_set_test_json_callback(t, search_json_quiet);
+
+    if (iperf_run_client(t) < 0)
+        goto out;
+
+    top = cJSON_Parse(t->json_output_string ? t->json_output_string : "");
+    end = top ? cJSON_GetObjectItem(top, "end") : NULL;
+    s = end ? cJSON_GetObjectItem(end, "sum_sent") : NULL;
+    r = end ? cJSON_GetObjectItem(end, "sum_received") : NULL;
+    if (s && r && (v = cJSON_GetObjectItem(s, "bits_per_second")) != NULL) {
+        *sent = v->valuedouble;
+        if ((v = cJSON_GetObjectItem(r, "bits_per_second")) != NULL) {
+            *received = v->valuedouble;
+            if ((v = cJSON_GetObjectItem(r, "lost_percent")) != NULL) {
+                *loss = v->valuedouble;
+                rc = 0;
+            }
+        }
+    }
+    if (rc < 0)
+        i_errno = IERECVRESULTS;   /* 요약이 없으면 결과 수신 실패로 본다 */
+    cJSON_Delete(top);
+
+  out:
+    iperf_free_test(t);
+    return rc;
+}
+
+/*
+ *   시험 1회를 실행하되, 실패하면 잠시 쉬고 SEARCH_RETRIES번까지 다시 시도한다.
+ *   병목 아래에서 연속으로 연결하면 가끔 연결 단계 오류가 나는데,
+ *   탐색 전체를 멈추기보다 그 시험만 다시 하는 편이 낫다.
+ *   두 번째 시험부터는 시작 전에 SEARCH_PAUSE_SEC초 쉰다.
+ */
+static int
+search_run_retry(struct iperf_test *test, int argc, char **argv, double target,
+                 double *sent, double *received, double *loss)
+{
+    static int first = 1;
+    int attempt;
+
+    for (attempt = 0; ; attempt++) {
+        if (!first)
+            sleep(SEARCH_PAUSE_SEC);
+        first = 0;
+        if (search_run_once(argc, argv, target, sent, received, loss) == 0)
+            return 0;
+        if (attempt >= SEARCH_RETRIES)
+            return -1;
+        iperf_err(test, "search trial at %.2f Mbit/s failed (%s), retrying",
+                  target / 1e6, iperf_strerror(i_errno));
+    }
+}
+
+/*
+ *   후보 c->target을 최대 SEARCH_RUNS회 시험하고 판정한다.
+ *   FAIL·HOLD가 나오면 나머지 시험은 판정을 바꾸지 못하므로 바로 멈춘다.
+ */
+static int
+search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_cand *c)
+{
+    int i;
+
+    c->verdict = VERDICT_PASS;
+    for (i = 0; i < SEARCH_RUNS; i++) {
+        if (search_run_retry(test, argc, argv, c->target,
+                             &c->sent[i], &c->received[i], &c->loss[i]) < 0)
+            return -1;
+        c->runs = i + 1;
+        if (!test->json_output)
+            iperf_printf(test, "target %7.2f Mbit/s  %d/%d  sent %7.2f  received %7.2f  loss %.2f%%\n",
+                         c->target / 1e6, i + 1, SEARCH_RUNS,
+                         c->sent[i] / 1e6, c->received[i] / 1e6, c->loss[i]);
+        if (c->sent[i] < c->target * (1 - SEARCH_RATE_TOL) ||
+            c->sent[i] > c->target * (1 + SEARCH_RATE_TOL)) {
+            c->verdict = VERDICT_HOLD;
+            break;
+        }
+        if (c->loss[i] > test->max_loss) {
+            c->verdict = VERDICT_FAIL;
+            break;
+        }
+    }
+    if (c->verdict == VERDICT_PASS)
+        c->median = median3(c->received, c->runs);
+
+    if (!test->json_output) {
+        if (c->verdict == VERDICT_PASS)
+            iperf_printf(test, "  PASS  median received %.2f Mbit/s\n", c->median / 1e6);
+        else if (c->verdict == VERDICT_FAIL)
+            iperf_printf(test, "  FAIL  loss %.2f%% > %g%%\n", c->loss[c->runs - 1], test->max_loss);
+        else
+            iperf_printf(test, "  HOLD  sent rate not within %d%% of target\n", (int) (SEARCH_RATE_TOL * 100));
+        iflush(test);
+    }
+    return 0;
+}
+
+/* -J일 때 최종 결과를 하나의 JSON 객체로 출력 */
+static void
+search_print_json(struct iperf_test *test, struct search_cand *c, int n, int best)
+{
+    static const char *names[] = { "PASS", "FAIL", "HOLD" };
+    cJSON *top = cJSON_CreateObject(), *srch = cJSON_CreateObject();
+    cJSON *cands = cJSON_CreateArray();
+    char *str;
+    int i, k;
+
+    cJSON_AddNumberToObject(srch, "max_loss", test->max_loss);
+    cJSON_AddNumberToObject(srch, "max_bitrate", (double) test->max_bitrate);
+    for (i = 0; i < n; i++) {
+        cJSON *jc = cJSON_CreateObject(), *runs = cJSON_CreateArray();
+        cJSON_AddNumberToObject(jc, "target_bits_per_second", c[i].target);
+        cJSON_AddStringToObject(jc, "verdict", names[c[i].verdict]);
+        for (k = 0; k < c[i].runs; k++) {
+            cJSON *jr = cJSON_CreateObject();
+            cJSON_AddNumberToObject(jr, "sent_bits_per_second", c[i].sent[k]);
+            cJSON_AddNumberToObject(jr, "received_bits_per_second", c[i].received[k]);
+            cJSON_AddNumberToObject(jr, "lost_percent", c[i].loss[k]);
+            cJSON_AddItemToArray(runs, jr);
+        }
+        cJSON_AddItemToObject(jc, "runs", runs);
+        if (c[i].verdict == VERDICT_PASS)
+            cJSON_AddNumberToObject(jc, "median_received_bits_per_second", c[i].median);
+        cJSON_AddItemToArray(cands, jc);
+    }
+    cJSON_AddItemToObject(srch, "candidates", cands);
+    if (best >= 0) {
+        cJSON_AddNumberToObject(srch, "selected_target_bits_per_second", c[best].target);
+        cJSON_AddNumberToObject(srch, "selected_median_received_bits_per_second", c[best].median);
+    } else
+        cJSON_AddNullToObject(srch, "selected_target_bits_per_second");
+    cJSON_AddItemToObject(top, "search", srch);
+
+    if ((str = cJSON_Print(top)) != NULL) {
+        fprintf(test->outfile, "%s\n", str);
+        cJSON_free(str);
+    }
+    cJSON_Delete(top);
+    iflush(test);
+}
 
 int
-iperf_search_run(struct iperf_test *test)
+iperf_search_run(struct iperf_test *test, int argc, char **argv)
 {
-    /* TODO: 탐색 구현 전 뼈대. 지금은 일반 시험 1회만 실행한다. */
-    return iperf_run_client(test);
+    struct search_cand c[SEARCH_MAX_CANDS];
+    int n = 0, i, best = -1, top_pass = -1;
+    double max = (double) test->max_bitrate;
+
+    memset(c, 0, sizeof(c));
+
+    /* 1. 후보: 상한의 25·50·75·100% */
+    for (i = 1; i <= 4; i++) {
+        c[n].target = max * i / 4;
+        if (search_test_cand(test, argc, argv, &c[n]) < 0)
+            return -1;
+        n++;
+    }
+
+    /* 2. 경계 보강: 합격 최고 후보 위의 칸을 반으로 나눠 한 번 더 시험 */
+    for (i = 0; i < 4; i++)
+        if (c[i].verdict == VERDICT_PASS)
+            top_pass = i;
+    if (top_pass < 0)
+        c[n].target = c[0].target / 2;                               /* 25%부터 실패 → 12.5% */
+    else if (top_pass < 3)
+        c[n].target = (c[top_pass].target + c[top_pass + 1].target) / 2;
+    if (top_pass < 3) {
+        if (search_test_cand(test, argc, argv, &c[n]) < 0)
+            return -1;
+        n++;
+    }
+
+    /* 3. 선택: PASS 후보 중 수신 처리량 중앙값 최대 */
+    for (i = 0; i < n; i++)
+        if (c[i].verdict == VERDICT_PASS && (best < 0 || c[i].median > c[best].median))
+            best = i;
+
+    if (test->json_output)
+        search_print_json(test, c, n, best);
+    else if (best >= 0)
+        iperf_printf(test, "Selected target %.2f Mbit/s; median received %.2f Mbit/s (loss <= %g%%)\n",
+                     c[best].target / 1e6, c[best].median / 1e6, test->max_loss);
+    else
+        iperf_printf(test, "No bitrate up to %.2f Mbit/s met loss <= %g%%\n",
+                     max / 1e6, test->max_loss);
+    iflush(test);
+    return 0;
 }

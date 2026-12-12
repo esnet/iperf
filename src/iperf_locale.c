@@ -198,6 +198,9 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
                            /* --search, --max-bitrate 도움말 */
                            "  --search                  UDP only: search for the highest bitrate that meets\n"
                            "                            --max-loss (requires --max-loss and --max-bitrate)\n"
+                           /* 탐색 기본 시험 시간: 숫자는 iperf.h의 SEARCH_DURATION과 맞출 것 */
+                           "                            Each trial runs 2 sec unless -t is given;\n"
+                           "                            use a longer -t for low rates or a small --max-loss\n"
                            "  --max-bitrate #[KMG]      upper limit of the bitrate search (used with --search)\n"
                            "  -w, --window    #[KMG]    set send/receive socket buffer sizes\n"
                            "                            (indirectly sets TCP window size)\n"

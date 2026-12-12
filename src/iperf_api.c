@@ -2059,6 +2059,9 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
             i_errno = IESEARCHBIDIR;
             return -1;
         }
+        /* -t·-n·-k를 안 줬으면 탐색용 기본 시험 시간. 기본 10초면 시험이 20회 안팎이라 몇 분 걸림 */
+        if (!duration_flag && test->settings->bytes == 0 && test->settings->blocks == 0)
+            test->duration = SEARCH_DURATION;
     }
 
     /* if no bytes or blocks specified, nor a duration_flag, and we have -F,

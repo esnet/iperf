@@ -16,7 +16,9 @@
  *                  실제 송신률이 목표의 ±5% 밖이면 HOLD (속도를 못 냈으니 판정 보류)
  *                  시험 중 CPU steal이 5%를 넘으면 그 시험을 최대 2번 다시 하고,
  *                  그래도 높으면 HOLD (VM이 멈췄다 몰아 보내 손실이 생길 수 있어 판정 보류)
- *   4. 선택      : PASS 후보 중 수신 처리량 중앙값이 가장 큰 것
+ *   4. 선택      : PASS 후보 중 수신 처리량 중앙값이 가장 큰 것.
+ *                  100% 후보까지 합격하면 한계가 상한보다 위일 수 있으므로
+ *                  --max-bitrate를 올려 다시 하라고 안내한다
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -295,9 +297,12 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
     return 0;
 }
 
-/* -J일 때 최종 결과를 하나의 JSON 객체로 출력 */
+/*
+ *   -J일 때 최종 결과를 하나의 JSON 객체로 출력
+ *   at_max : 100% 후보까지 합격했으면 1 (max_bitrate_reached로 출력)
+ */
 static void
-search_print_json(struct iperf_test *test, struct search_cand *c, int n, int best)
+search_print_json(struct iperf_test *test, struct search_cand *c, int n, int best, int at_max)
 {
     static const char *names[] = { "PASS", "FAIL", "HOLD" };
     cJSON *top = cJSON_CreateObject(), *srch = cJSON_CreateObject();
@@ -334,6 +339,7 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
         cJSON_AddNumberToObject(srch, "selected_median_received_bits_per_second", c[best].median);
     } else
         cJSON_AddNullToObject(srch, "selected_target_bits_per_second");
+    cJSON_AddBoolToObject(srch, "max_bitrate_reached", at_max);
     cJSON_AddItemToObject(top, "search", srch);
 
     if ((str = cJSON_Print(top)) != NULL) {
@@ -348,7 +354,7 @@ int
 iperf_search_run(struct iperf_test *test, int argc, char **argv)
 {
     struct search_cand c[SEARCH_MAX_CANDS];
-    int n = 0, i, best = -1, top_pass = -1;
+    int n = 0, i, best = -1, top_pass = -1, at_max;
     double max = (double) test->max_bitrate;
     double lo, hi;
 
@@ -391,14 +397,25 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
         if (c[i].verdict == VERDICT_PASS && (best < 0 || c[i].median > c[best].median))
             best = i;
 
+    /*
+     *   상한 도달: 100% 후보(--max-bitrate)까지 합격하면 실제 한계는 상한보다 위일 수 있다.
+     *   선택값이 상한일 때 그것을 회선 한계로 오해하지 않게 안내한다.
+     */
+    at_max = (top_pass == 3);
+
     if (test->json_output)
-        search_print_json(test, c, n, best);
-    else if (best >= 0)
-        iperf_printf(test, "Selected target %.2f Mbit/s; median received %.2f Mbit/s (loss <= %g%%)\n",
-                     c[best].target / 1e6, c[best].median / 1e6, test->max_loss);
-    else
-        iperf_printf(test, "No bitrate up to %.2f Mbit/s met loss <= %g%%\n",
-                     max / 1e6, test->max_loss);
+        search_print_json(test, c, n, best, at_max);
+    else {
+        if (best >= 0)
+            iperf_printf(test, "Selected target %.2f Mbit/s; median received %.2f Mbit/s (loss <= %g%%)\n",
+                         c[best].target / 1e6, c[best].median / 1e6, test->max_loss);
+        else
+            iperf_printf(test, "No bitrate up to %.2f Mbit/s met loss <= %g%%\n",
+                         max / 1e6, test->max_loss);
+        if (at_max)
+            iperf_printf(test, "Note: --max-bitrate %.2f Mbit/s passed; the limit may be higher. "
+                         "Rerun with a larger --max-bitrate\n", max / 1e6);
+    }
     iflush(test);
     return 0;
 }

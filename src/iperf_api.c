@@ -1133,6 +1133,12 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
          * required_argument: 뒤에 값이 와야 함 (예: --max-loss 1)
          * OPT_MAX_LOSS    : 이 옵션을 만나면 switch의 case OPT_MAX_LOSS로 간다 */
         {"max-loss", required_argument, NULL, OPT_MAX_LOSS},
+        /*
+         *   "search"      : 값 없는 스위치 (no_argument)
+         *   "max-bitrate" : 값 필요 (예: --max-bitrate 100M)
+         */
+        {"search", no_argument, NULL, OPT_SEARCH},
+        {"max-bitrate", required_argument, NULL, OPT_MAX_BITRATE},
         {"window", required_argument, NULL, 'w'},
         {"bind", required_argument, NULL, 'B'},
 #if defined(CAN_BIND_TO_DEVICE)
@@ -1468,6 +1474,28 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                 /* 클라이언트 전용 옵션이라는 표시.
                  * 서버(-s)에서 이 옵션을 쓰면 뒤쪽 검사에서
                  * "client only" 오류로 막아준다 */
+                client_flag = 1;
+                break;
+            }
+            case OPT_SEARCH:
+                /* 탐색 모드 켜기. 다른 옵션과의 조합은 모든 옵션을 읽은 뒤 검사 */
+                test->search = 1;
+                client_flag = 1;
+                break;
+            case OPT_MAX_BITRATE: {
+                /*
+                 *   unit_atof_rate : -b와 같은 형식("100M" → 100000000)으로 변환.
+                 *                    단위가 틀리면 i_errno = IEUNITVAL로 표시
+                 *   v <= 0         : 0이나 음수는 상한으로 의미가 없음
+                 */
+                double v = unit_atof_rate(optarg);
+                if (i_errno != 0)
+                    return -1;
+                if (v <= 0) {
+                    i_errno = IEMAXBITRATE;
+                    return -1;
+                }
+                test->max_bitrate = (iperf_size_t) v;
                 client_flag = 1;
                 break;
             }
@@ -2002,12 +2030,38 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
     if (!rate_flag)
 	test->settings->rate = test->protocol->id == Pudp ? UDP_RATE : 0;
 
-    /* --max-loss는 UDP 전용(TCP는 재전송으로 손실률이 없음).
-     * 조건이 참이면(옵션을 썼는데 UDP가 아니면) 오류로 처리한다.
-     * -u가 옵션 뒤에 와도 판단할 수 있도록 모든 옵션을 읽은 뒤 검사한다. */
-    if (test->max_loss >= 0 && test->protocol->id != Pudp) {
-        i_errno = IEMAXLOSS;    /* 오류 번호 기록, 메시지는 main()이 출력 (iperf_error.c의 문구로 출력) */
-        return -1;              /* 옵션 처리 실패 */
+    /*
+     *   --search 옵션 조합 검사. 옵션 순서와 무관하게 판단하려고 모든 옵션을 읽은 뒤 한다.
+     *   --max-loss, --max-bitrate : 탐색의 기준·범위라서 --search 없이는 의미 없음
+     *   -u                        : 손실률 기준은 UDP에만 있음 (TCP는 재전송)
+     *   rate_flag                 : -b를 썼으면 1. -b("이 속도로 보내라")는 탐색과 충돌
+     *   bidirectional             : 두 방향 손실을 어떻게 판정할지 미정이라 우선 막음 (-R은 허용)
+     *   오류 문구는 main()이 iperf_strerror()로 출력한다.
+     */
+    if (!test->search && (test->max_loss >= 0 || test->max_bitrate > 0)) {
+        i_errno = IESEARCHONLY;
+        return -1;
+    }
+    if (test->search) {
+        if (test->protocol->id != Pudp) {
+            i_errno = IESEARCHUDP;
+            return -1;
+        }
+        if (test->max_loss < 0 || test->max_bitrate == 0) {
+            i_errno = IESEARCHARGS;
+            return -1;
+        }
+        if (rate_flag) {
+            i_errno = IESEARCHBITRATE;
+            return -1;
+        }
+        if (test->bidirectional) {
+            i_errno = IESEARCHBIDIR;
+            return -1;
+        }
+        /* -t·-n·-k를 안 줬으면 탐색용 기본 시험 시간. 기본 10초면 시험이 20회 안팎이라 몇 분 걸림 */
+        if (!duration_flag && test->settings->bytes == 0 && test->settings->blocks == 0)
+            test->duration = SEARCH_DURATION;
     }
 
     /* if no bytes or blocks specified, nor a duration_flag, and we have -F,
@@ -3531,6 +3585,9 @@ iperf_defaults(struct iperf_test *testp)
     /* --max-loss 옵션의 프로그램 시작 시 기본값: 옵션 꺼짐.
      * 0으로 두면 "손실 0% 허용"과 구분이 안 돼서 -1을 쓴다. */
     testp->max_loss = -1;
+    /* --search, --max-bitrate 기본값: 둘 다 꺼짐 */
+    testp->search = 0;
+    testp->max_bitrate = 0;
     testp->settings->bitrate_limit = 0;
     testp->settings->bitrate_limit_interval = 5;
     testp->settings->bitrate_limit_stats_per_interval = 0;
@@ -3852,6 +3909,9 @@ iperf_reset_test(struct iperf_test *test)
      /* 서버는 시험이 끝나면 이 함수로 설정을 초기화하고 다음 손님을 기다린다.
      * 여기서 지우지 않으면 이전 클라이언트의 값이 다음 시험에 남아버린다. */
     test->max_loss = -1;
+    /* --search, --max-bitrate도 이전 시험 값이 남지 않게 초기화 */
+    test->search = 0;
+    test->max_bitrate = 0;
     test->no_delay = 0;
 
     FD_ZERO(&test->read_set);

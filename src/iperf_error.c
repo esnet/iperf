@@ -215,7 +215,26 @@ iperf_strerror(int int_errno)
             break;
         /* --max-loss 옵션 오류인 경우이다. IEMAXLOSS 오류 번호에 대응하는 사람용 문구 */
         case IEMAXLOSS:
-            snprintf(errstr, len, "--max-loss must be between 0 and 100 and requires UDP (-u)");
+            snprintf(errstr, len, "--max-loss must be between 0 and 100");
+            break;
+        /* --search 옵션 조합 오류 문구 (번호 정의는 iperf_api.h) */
+        case IESEARCHUDP:
+            snprintf(errstr, len, "--search requires UDP (-u)");
+            break;
+        case IESEARCHARGS:
+            snprintf(errstr, len, "--search requires both --max-loss and --max-bitrate");
+            break;
+        case IESEARCHONLY:
+            snprintf(errstr, len, "--max-loss and --max-bitrate require --search");
+            break;
+        case IESEARCHBITRATE:
+            snprintf(errstr, len, "--search cannot be used with -b (use --max-bitrate to set the upper limit)");
+            break;
+        case IEMAXBITRATE:
+            snprintf(errstr, len, "--max-bitrate must be greater than 0");
+            break;
+        case IESEARCHBIDIR:
+            snprintf(errstr, len, "--search cannot be used with --bidir");
             break;
         case IESETCLIENTAUTH:
             snprintf(errstr, len, "you must specify a username, password, and path to a valid RSA public key");

@@ -1,6 +1,17 @@
 iperf3 Release Notes
 ====================
 
+iperf-3.22.2 2026-12-18
+-----------------------
+
+* Security notes
+
+    * Thanks to Ege BALCI <egebalci@protonmail.com> for reporting an
+      integer overflow / out-of-bounds access vulnerability
+      (CVE-2026-148288). If exploited, it could cause a crash or
+      unintended, out-of-bounds memory writes in an iperf3 server
+      process.
+
 iperf-3.22.1 2026-11-19
 -----------------------
 

@@ -3913,12 +3913,17 @@ iperf_stats_callback(struct iperf_test *test)
     struct iperf_sctp_info sctp_info;
 #endif /* HAVE_SCTP_H */
 
-    temp.omitted = test->omitting;
-    temp.rtt = 0;
-    temp.rttvar = 0;
-    temp.pmtu = 0;
     SLIST_FOREACH(sp, &test->streams, streams) {
         rp = sp->result;
+	/*
+	 * Which of the fields below get filled in depends on the
+	 * protocol and on what the platform can report, and
+	 * add_to_interval_list() copies the whole struct into the
+	 * interval list for the reporter to print, so start each
+	 * record from a known state.
+	 */
+	memset(&temp, 0, sizeof(temp));
+	temp.omitted = test->omitting;
 	temp.bytes_transferred = sp->sender ? rp->bytes_sent_this_interval : rp->bytes_received_this_interval;
 
         // Total bytes transferred this interval

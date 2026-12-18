@@ -1,6 +1,15 @@
 iperf3 Project News
 ===================
 
+2026-12-18:  iperf-3.22.2 released
+----------------------------------
+
+| GitHub Release:  https://github.com/esnet/iperf/releases/tag/3.22.2
+| URL:  https://downloads.es.net/pub/iperf/iperf-3.22.2.tar.gz
+| SHA256:  ``b9c1cc6c7e16152e0fff7921bd3a88d9d242c4670edf4df6ef815e89d9b260a4``
+
+iperf-3.22.2 fixes several potential integer overflow conditions.
+
 2026-11-19:  iperf-3.22.1 released
 ----------------------------------
 

@@ -21,6 +21,9 @@ of binary packages for various operating systems and distributions:
   part of RedHat Enterprise Linux 7.4 and later (as well as CentOS 7.4
   and later, and all versions of Rocky Linux), and can generally be
   installed with ``yum install iperf3``.
+* SLES/openSUSE: ``iperf3`` is packaged as ``iperf``, with
+  ``iperf-devel`` also available.  It can generally be installed with
+  ``sudo zypper install iperf``.
 * Ubuntu:  `iperf3 <https://launchpad.net/ubuntu/+source/iperf3>`_,
   is available in Trusty (backports), and as a part of the main
   release in Vivid and newer. It can generally be installed with

@@ -45,6 +45,9 @@
 #include <limits.h>
 #include <ctype.h>
 #include <float.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <sys/types.h>
 
 #ifdef ENABLE_LOCALES
 #include <locale.h>

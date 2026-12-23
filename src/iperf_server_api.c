@@ -206,6 +206,15 @@ iperf_accept(struct iperf_test *test)
             goto error_handling;
         if (iperf_exchange_parameters(test) < 0)
             goto error_handling;
+
+        // Send server's parameters (if supported by the client)
+        if (test->client_capability_server_params) {
+            if (iperf_send_state(test, SERVER_PARAM_EXCHANGE) != 0)  // Only send the request - without changing server's state
+                goto error_handling;
+            if (iperf_send_server_params(test) < 0)
+                goto error_handling;
+        }
+
         if (test->server_affinity != -1) {
             if (iperf_setaffinity(test, test->server_affinity) != 0)
                 goto error_handling;
@@ -274,7 +283,9 @@ iperf_handle_message_server(struct iperf_test *test)
                 FD_CLR(sp->socket, &test->write_set);
                 close(sp->socket);
             }
-            test->reporter_callback(test);
+            if (!test->remote_capability_split_results) { // Backward compatibility - if the client does not support split results
+                test->reporter_callback(test);
+            }
             if (iperf_set_send_state(test, EXCHANGE_RESULTS) != 0)
                 return -1;
             if (iperf_exchange_results(test) < 0)
@@ -283,6 +294,9 @@ iperf_handle_message_server(struct iperf_test *test)
                 return -1;
             if (test->on_test_finish)
                 test->on_test_finish(test);
+            if (test->remote_capability_split_results) { // When client support split results
+                test->reporter_callback(test);
+            }
             break;
         case IPERF_DONE:
             break;

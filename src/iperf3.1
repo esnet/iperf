@@ -113,7 +113,9 @@ viewed by running iperf3 with the -h flag.
 Set server port to listen on/connect to to \fIn\fR (default 5201)
 .TP
 .BR -f ", " --format " [kmgtKMGT]"
-Set format to report: Kbits/Mbits/Gbits/Tbits
+Set format to report: lower-case \fBkmgt\fR selects decimal
+Kbits/Mbits/Gbits/Tbits, while upper-case \fBKMGT\fR selects
+KBytes/MBytes/GBytes/TBytes using binary multiples of 1024.
 .TP
 .BR -i ", " --interval " \fIn\fR"
 Pause \fIn\fR seconds between periodic throughput reports;

@@ -99,7 +99,9 @@
 static int send_parameters(struct iperf_test *test);
 static int get_parameters(struct iperf_test *test);
 static int send_results(struct iperf_test *test);
+static int send_output_summary(struct iperf_test *test);
 static int get_results(struct iperf_test *test);
+static int get_output_summary(struct iperf_test *test);
 static int diskfile_send(struct iperf_stream *sp);
 static int diskfile_recv(struct iperf_stream *sp);
 static int JSON_write(int fd, cJSON *json);
@@ -346,6 +348,12 @@ int
 iperf_get_test_get_server_output(struct iperf_test *ipt)
 {
     return ipt->get_server_output;
+}
+
+int
+iperf_get_test_get_client_output(struct iperf_test *ipt)
+{
+    return (ipt->get_client_output && (ipt->client_capability_client_output || ipt->role == 'c'));
 }
 
 char
@@ -733,6 +741,12 @@ iperf_set_test_get_server_output(struct iperf_test *ipt, int get_server_output)
 }
 
 void
+iperf_set_test_get_client_output(struct iperf_test *ipt, int get_client_output)
+{
+    ipt->get_client_output = get_client_output;
+}
+
+void
 iperf_set_test_unit_format(struct iperf_test *ipt, char unit_format)
 {
     ipt->settings->unit_format = unit_format;
@@ -1114,6 +1128,8 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         {"json-stream", no_argument, NULL, OPT_JSON_STREAM},
         {"json-stream-full-output", no_argument, NULL, OPT_JSON_STREAM_FULL_OUTPUT},
         {"version", no_argument, NULL, 'v'},
+        {"get-server-full-version", no_argument, NULL, OPT_GET_SERVER_FULL_VERSION},
+        {"allow-server-full-version", no_argument, NULL, OPT_ALLOW_SERVER_FULL_VERSION},
         {"server", no_argument, NULL, 's'},
         {"client", required_argument, NULL, 'c'},
         {"udp", no_argument, NULL, 'u'},
@@ -1166,6 +1182,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 	{"logfile", required_argument, NULL, OPT_LOGFILE},
 	{"forceflush", no_argument, NULL, OPT_FORCEFLUSH},
 	{"get-server-output", no_argument, NULL, OPT_GET_SERVER_OUTPUT},
+        {"get-client-output", no_argument, NULL, OPT_GET_CLIENT_OUTPUT},
 	{"udp-counters-64bit", no_argument, NULL, OPT_UDP_COUNTERS_64BIT},
  	{"no-fq-socket-pacing", no_argument, NULL, OPT_NO_FQ_SOCKET_PACING},
 #if defined(HAVE_DONT_FRAGMENT)
@@ -1287,6 +1304,14 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                 printf("%s (cJSON %s)\n%s\n%s\n", version, cJSON_Version(), get_system_info(),
 		       get_optional_features());
                 exit(0);
+            case OPT_GET_SERVER_FULL_VERSION:
+                test->get_server_full_version = 1;
+                client_flag = 1;
+                break;
+            case OPT_ALLOW_SERVER_FULL_VERSION:
+                test->allow_server_full_version = 1;
+                server_flag = 1;
+                break;
             case 's':
                 if (test->role == 'c') {
                     i_errno = IESERVCLIENT;
@@ -1716,6 +1741,10 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 		test->get_server_output = 1;
 		client_flag = 1;
 		break;
+	    case OPT_GET_CLIENT_OUTPUT:
+		test->get_client_output = 1;
+		server_flag = 1;
+		break;
 	    case OPT_UDP_COUNTERS_64BIT:
 		test->udp_counters_64bit = 1;
                 client_flag = 1;
@@ -2069,6 +2098,18 @@ void iperf_close_logfile(struct iperf_test *test)
 }
 
 int
+iperf_send_state(struct iperf_test *test, signed char state)
+{
+    if (test->ctrl_sck >= 0) {
+        if (Nwrite(test->ctrl_sck, (char*) &state, sizeof(state), Ptcp) < 0) {
+	    i_errno = IESENDMESSAGE;
+	    return -1;
+        }
+    }
+    return 0;
+}
+
+int
 iperf_set_send_state(struct iperf_test *test, signed char state)
 {
     if (test->ctrl_sck >= 0) {
@@ -2410,20 +2451,40 @@ iperf_exchange_parameters(struct iperf_test *test)
 int
 iperf_exchange_results(struct iperf_test *test)
 {
-    if (test->role == 'c') {
+    if (test->role == 'c') { // Client
         /* Send results to server. */
 	if (send_results(test) < 0)
             return -1;
         /* Get server results. */
         if (get_results(test) < 0)
             return -1;
-    } else {
+        if (test->remote_capability_split_results) {
+            /* Add latest report statistics */
+            test->reporter_callback(test);
+            /* Send output summary to server. */
+            if (send_output_summary(test) < 0)
+                return -1;
+            /* Get output summary from server. */
+            if (get_output_summary(test) < 0)
+                return -1;
+        }
+    } else { // Server
         /* Get client results. */
         if (get_results(test) < 0)
             return -1;
         /* Send results to client. */
 	if (send_results(test) < 0)
             return -1;
+        if (test->remote_capability_split_results) {
+            /* Report results once client's results are received */
+            test->reporter_callback(test);
+            /* Get output summary from client. */
+            if (get_output_summary(test) < 0)
+                return -1;
+            /* Send output summary to client. */
+            if (send_output_summary(test) < 0)
+                return -1;
+        }
     }
     return 0;
 }
@@ -2528,6 +2589,13 @@ send_parameters(struct iperf_test *test)
 #endif // HAVE_SSL
 	if (test->settings->skip_rx_copy)
 	    cJSON_AddNumberToObject(j, "skip_rx_copy", test->settings->skip_rx_copy);
+	if (test->get_server_full_version)
+	    cJSON_AddNumberToObject(j, "get_server_full_version", test->get_server_full_version);
+	if (test->allow_server_full_version)
+	    cJSON_AddNumberToObject(j, "allow_server_full_version", test->allow_server_full_version);
+	cJSON_AddNumberToObject(j, "cap_server_params", 1); // Client capability - can receive parameters from the server
+        cJSON_AddNumberToObject(j, "cap_split_results", 1); // Client capability - split results and output summary send/receive
+        cJSON_AddNumberToObject(j, "cap_client_output", 1); // Client capability - sent cleint output to server
 	cJSON_AddStringToObject(j, "client_version", IPERF_VERSION);
 
 	if (test->debug) {
@@ -2802,11 +2870,22 @@ get_parameters(struct iperf_test *test)
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "skip_rx_copy", cJSON_Number)) != NULL){
             test->settings->skip_rx_copy = (j_p->valueint) ? 1: 0;
         }
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "cap_server_params", cJSON_Number)) != NULL){
+	    test->client_capability_server_params = (j_p->valueint) ? 1: 0;
+        }
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "get_server_full_version", cJSON_Number)) != NULL){
+	    test->get_server_full_version = (j_p->valueint) ? 1: 0;
+	}
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "cap_client_output", cJSON_Number)) != NULL){
+	    test->client_capability_client_output = (j_p->valueint) ? 1: 0;
+        }
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "cap_split_results", cJSON_Number)) != NULL){
+	    test->remote_capability_split_results = (j_p->valueint) ? 1: 0;
+        }
 	if (test->mode && test->protocol->id == Ptcp && has_tcpinfo_retransmits())
 	    test->sender_has_retransmits = 1;
 	if (test->settings->rate)
 	    cJSON_AddNumberToObject(test->json_start, "target_bitrate", test->settings->rate);
-
 	cJSON_Delete(j);
 
         /* Check flag / role compatibility. */
@@ -2822,14 +2901,13 @@ get_parameters(struct iperf_test *test)
             return -1;
         }
 
-      if (test->protocol->id == Pudp && test->settings->gso) {
-          test->settings->gso_dg_size = test->settings->blksize;
-          /* use the multiple of datagram size for the best efficiency. */
-          if (test->settings->gso_dg_size > 0) {
-              test->settings->gso_bf_size = (test->settings->gso_bf_size / test->settings->gso_dg_size) * test->settings->gso_dg_size;
-          }
-       }
-
+        if (test->protocol->id == Pudp && test->settings->gso) {
+            test->settings->gso_dg_size = test->settings->blksize;
+            /* use the multiple of datagram size for the best efficiency. */
+            if (test->settings->gso_dg_size > 0) {
+                test->settings->gso_bf_size = (test->settings->gso_bf_size / test->settings->gso_dg_size) * test->settings->gso_dg_size;
+            }
+        }
 
         /* Ensure that the client does not request to run longer than the server's configured max */
         if ((test->max_server_duration > 0) && (((test->duration + test->omit) > test->max_server_duration) || (test->duration == 0))) {
@@ -2837,6 +2915,114 @@ get_parameters(struct iperf_test *test)
             r = -1;
         }
 
+        /* Ensure that total requested data rate is not above the server's limit */
+        iperf_size_t total_requested_rate = test->num_streams * test->settings->rate * (test->mode == BIDIRECTIONAL? 2 : 1);
+        if (test->settings->bitrate_limit && total_requested_rate > test->settings->bitrate_limit) {
+            i_errno = IETOTALRATE;
+            r = -1;
+        }
+
+        total_requested_rate = test->num_streams * test->settings->fqrate * (test->mode == BIDIRECTIONAL? 2 : 1);
+        if (test->settings->bitrate_limit && total_requested_rate > test->settings->bitrate_limit) {
+            i_errno = IETOTALRATE;
+            r = -1;
+        }
+    }
+
+    return r;
+}
+
+/*************************************************************/
+
+int
+iperf_send_server_params(struct iperf_test *test)
+{
+    int r = 0;
+    cJSON *j;
+    char msg_buf[512];
+
+    j = cJSON_CreateObject();
+    if (j == NULL) {
+	i_errno = IESENDPARAMS;
+	r = -1;
+    } else {
+	cJSON_AddStringToObject(j, "server_version", IPERF_VERSION);
+        cJSON_AddNumberToObject(j, "cap_split_results", 1);
+        if (test->settings->bitrate_limit)
+	    cJSON_AddNumberToObject(j, "bitrate_limit", test->settings->bitrate_limit);
+        if (test->get_client_output)
+            cJSON_AddNumberToObject(j, "get_client_output", test->get_client_output);
+        if (test->get_server_full_version) {
+            if (test->allow_server_full_version) {
+                snprintf(msg_buf, sizeof(msg_buf), "%s (cJSON %s)\n%s\n%s", version, cJSON_Version(), get_system_info(),
+	                get_optional_features());
+            } else {
+                snprintf(msg_buf, sizeof(msg_buf), "%s (server does not allow sending full version info)", version);
+            }
+            cJSON_AddStringToObject(j, "server_full_version", msg_buf);
+        }
+
+	if (test->debug) {
+	    char *str = cJSON_Print(j);
+	    printf("send_server_parameters:\n%s\n", str);
+	    cJSON_free(str);
+	}
+
+	if (JSON_write(test->ctrl_sck, j) < 0) {
+	    i_errno = IESENDPARAMS;
+	    r = -1;
+	}
+	cJSON_Delete(j);
+    }
+
+    return r;
+}
+
+/*************************************************************/
+
+int
+iperf_get_server_params(struct iperf_test *test)
+{
+    int r = 0;
+    cJSON *j;
+    cJSON *j_p;
+
+    j = JSON_read(test->ctrl_sck, MAX_PARAMS_JSON_STRING);
+    if (j == NULL) {
+	i_errno = IERECVPARAMS;
+        r = -1;
+    } else {
+	if (test->debug) {
+            char *str;
+            str = cJSON_Print(j);
+            printf("get_parameters:\n%s\n", str );
+            cJSON_free(str);
+	}
+
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "server_version", cJSON_String)) != NULL) {
+            cJSON_AddStringToObject(test->json_start, "server_version", j_p->valuestring);
+            if (test->verbose)
+                iperf_printf(test, "Server Version: %s\n", j_p->valuestring);
+        }
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "cap_split_results", cJSON_Number)) != NULL) {
+            test->remote_capability_split_results = j_p->valueint;
+        }
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "bitrate_limit", cJSON_Number)) != NULL)
+	    test->settings->bitrate_limit = j_p->valueint;
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "get_client_output", cJSON_Number)) != NULL)
+            test->get_client_output = j_p->valueint;
+        if (test->get_server_full_version) {
+	    if ((j_p = iperf_cJSON_GetObjectItemType(j, "server_full_version", cJSON_String)) != NULL) {
+	        printf("Server Full Version: %s\n", j_p->valuestring);
+                r = 1; // Indicate that client should terminate without error
+	    } else {
+                iperf_err(test, "Server does not support --get-server-full-version option");
+                i_errno = IENOSERVERFULLVERSION;
+                r = -1;
+            }
+        }
+
+	cJSON_Delete(j);
 
         /* Ensure that total requested data rate is not above the server's limit */
         iperf_size_t total_requested_rate = test->num_streams * test->settings->rate * (test->mode == BIDIRECTIONAL? 2 : 1);
@@ -2872,6 +3058,46 @@ get_parameters(struct iperf_test *test)
 
 /*************************************************************/
 
+static void
+generate_output_summary(struct iperf_test *test, cJSON *j)
+{
+    /* If sending output to the remote side, then do this */
+    if ((test->role == 's' && test->get_server_output) ||
+        (test->role == 'c' && iperf_get_test_get_client_output(test)))
+    {
+	if (test->json_output) {
+	    /* Add JSON output */
+            char *output_name = (test->role == 's') ? "server_output_json" : "client_output_json";
+            cJSON_AddItemReferenceToObject(j, output_name, test->json_top);
+	}
+	else {
+            /* Add textual output */
+            size_t buflen = 0;
+
+            /* Figure out how much room we need to hold the complete output string */
+            struct iperf_textline *t;
+
+            TAILQ_FOREACH(t, &(test->output_list), textlineentries) {
+                buflen += strlen(t->line);
+            }
+
+            /* Allocate and build it up from the component lines */
+            char *output = calloc(buflen + 1, 1);
+            TAILQ_FOREACH(t, &(test->output_list), textlineentries) {
+                strncat(output, t->line, buflen);
+                buflen -= strlen(t->line);
+            }
+
+            char *output_name = (test->role == 's') ? "server_output_text" : "client_output_text";
+            cJSON_AddStringToObject(j, output_name, output);
+
+            free(output);
+	}
+    }
+}
+
+/*****************/
+
 static int
 send_results(struct iperf_test *test)
 {
@@ -2903,33 +3129,13 @@ send_results(struct iperf_test *test)
 	    cJSON_AddStringToObject(j, "congestion_used", test->congestion_used);
 	}
 
-	/* If on the server and sending server output, then do this */
-	if (test->role == 's' && test->get_server_output) {
-	    if (test->json_output) {
-		/* Add JSON output */
-		cJSON_AddItemReferenceToObject(j, "server_output_json", test->json_top);
-	    }
-	    else {
-		/* Add textual output */
-		size_t buflen = 0;
-
-		/* Figure out how much room we need to hold the complete output string */
-		struct iperf_textline *t;
-		TAILQ_FOREACH(t, &(test->server_output_list), textlineentries) {
-		    buflen += strlen(t->line);
-		}
-
-		/* Allocate and build it up from the component lines */
-		char *output = calloc(buflen + 1, 1);
-		TAILQ_FOREACH(t, &(test->server_output_list), textlineentries) {
-		    strncat(output, t->line, buflen);
-		    buflen -= strlen(t->line);
-		}
-
-		cJSON_AddStringToObject(j, "server_output_text", output);
-        free(output);
-	    }
-	}
+        /*
+         * Backward compatibility: If client requested server output but server doesn't support split results and output summary retrieval.
+         * If on the server and sending server output, then do this
+         */
+	if (test->role == 's' && !test->remote_capability_split_results && test->get_server_output) {
+            generate_output_summary(test, j);
+        }
 
 	j_streams = cJSON_CreateArray();
 	if (j_streams == NULL) {
@@ -2979,6 +3185,41 @@ send_results(struct iperf_test *test)
     return r;
 }
 
+/*****************/
+
+static int
+send_output_summary(struct iperf_test *test)
+{
+    int r = 0;
+    cJSON *j;
+    /* If sending output to the remote side, then do this */
+    if ((test->role == 's' && test->get_server_output) ||
+        (test->role == 'c' && iperf_get_test_get_client_output(test)))
+    {
+        j = cJSON_CreateObject();
+        if (j == NULL) {
+            i_errno = IEPACKAGERESULTS;
+            return -1;
+        }
+
+        generate_output_summary(test, j);
+
+        if (test->debug) {
+            char *str = cJSON_Print(j);
+            printf("send_output_summary\n%s\n", str);
+            cJSON_free(str);
+        }
+        if (JSON_write(test->ctrl_sck, j) < 0) {
+            i_errno = IESENDRESULTS;
+            r = -1;
+        }
+
+	cJSON_Delete(j);
+    }
+
+    return r;
+}
+
 /*************************************************************/
 
 static int
@@ -3019,6 +3260,12 @@ get_results(struct iperf_test *test)
 	i_errno = IERECVRESULTS;
         r = -1;
     } else {
+        if (test->debug) {
+            char *str = cJSON_Print(j);
+            printf("get_results\n%s\n", str);
+            cJSON_free(str);
+        }
+
 	j_cpu_util_total = iperf_cJSON_GetObjectItemType(j, "cpu_util_total", cJSON_Number);
 	j_cpu_util_user = iperf_cJSON_GetObjectItemType(j, "cpu_util_user", cJSON_Number);
 	j_cpu_util_system = iperf_cJSON_GetObjectItemType(j, "cpu_util_system", cJSON_Number);
@@ -3027,12 +3274,6 @@ get_results(struct iperf_test *test)
 	    i_errno = IERECVRESULTS;
 	    r = -1;
 	} else {
-	    if (test->debug) {
-                char *str = cJSON_Print(j);
-                printf("get_results\n%s\n", str);
-                cJSON_free(str);
-	    }
-
 	    test->remote_cpu_util[0] = j_cpu_util_total->valuedouble;
 	    test->remote_cpu_util[1] = j_cpu_util_user->valuedouble;
 	    test->remote_cpu_util[2] = j_cpu_util_system->valuedouble;
@@ -3142,15 +3383,17 @@ get_results(struct iperf_test *test)
 			}
 		    }
 		}
+
 		/*
+                 * Backward compatibility when server does not support split of results and output summary retrieval.
 		 * If we're the client and we're supposed to get remote results,
 		 * look them up and process accordingly.
 		 */
-		if (test->role == 'c' && iperf_get_test_get_server_output(test)) {
+		if (test->role == 'c' && !test->remote_capability_split_results && iperf_get_test_get_server_output(test)) {
 		    /* Look for JSON.  If we find it, grab the object so it doesn't get deleted. */
 		    j_server_output = cJSON_DetachItemFromObject(j, "server_output_json");
 		    if (j_server_output != NULL) {
-			test->json_server_output = j_server_output;
+			test->json_remote_output = j_server_output;
 		    }
 		    else {
 			/* No JSON, look for textual output.  Make a copy of the text for later. */
@@ -3171,6 +3414,56 @@ get_results(struct iperf_test *test)
 	cJSON_Delete(j);
     }
     return r;
+}
+
+/*****************/
+
+static int
+get_output_summary(struct iperf_test *test)
+{
+    cJSON *j;
+    cJSON *j_output;
+
+    /*
+     * If we're supposed to get remote results,
+     * look them up and process accordingly.
+     */
+
+    if ((test->role == 'c' && iperf_get_test_get_server_output(test)) ||
+        (test->role == 's' && iperf_get_test_get_client_output(test)))
+    {
+        j = JSON_read(test->ctrl_sck, 0);
+        if (j == NULL) {
+            i_errno = IERECVRESULTS;
+            return -1;
+        }
+
+        if (test->debug) {
+            char *str = cJSON_Print(j);
+            printf("get_output_summary\n%s\n", str);
+            cJSON_free(str);
+        }
+
+        /* Look for JSON.  If we find it, grab the object so it doesn't get deleted. */
+        j_output = cJSON_DetachItemFromObject(j, test->role == 'c' ? "server_output_json" : "client_output_json");
+        if (j_output != NULL) {
+            test->json_remote_output = j_output;
+        }
+        else {
+            /* No JSON, look for textual output.  Make a copy of the text for later. */
+            j_output = iperf_cJSON_GetObjectItemType(j, test->role == 'c' ? "server_output_text" : "client_output_text", cJSON_String);
+            if (j_output != NULL) {
+                if (test->role == 'c') {
+                    test->server_output_summary_text = strdup(j_output->valuestring);
+                } else {
+                    test->client_output_summary_text = strdup(j_output->valuestring);
+                }
+            }
+        }
+
+        cJSON_Delete(j);
+    }
+    return 0;
 }
 
 /*************************************************************/
@@ -3570,7 +3863,7 @@ iperf_defaults(struct iperf_test *testp)
     testp->on_connect = iperf_on_connect;
     testp->on_test_finish = iperf_on_test_finish;
 
-    TAILQ_INIT(&testp->server_output_list);
+    TAILQ_INIT(&testp->output_list);
 
     return 0;
 }
@@ -3677,7 +3970,20 @@ iperf_free_test(struct iperf_test *test)
 	free(test->server_output_text);
 	test->server_output_text = NULL;
     }
+    if (test->server_output_summary_text) {
+	free(test->server_output_summary_text);
+	test->server_output_summary_text = NULL;
+    }
 
+    if (test->client_output_text) {
+	free(test->client_output_text);
+	test->client_output_text = NULL;
+    }
+    if (test->client_output_summary_text) {
+	free(test->client_output_summary_text);
+	test->client_output_summary_text = NULL;
+    }
+    
     if (test->json_output_string) {
 	free(test->json_output_string);
 	test->json_output_string = NULL;
@@ -3685,9 +3991,9 @@ iperf_free_test(struct iperf_test *test)
 
     /* Free output line buffers, if any (on the server only) */
     struct iperf_textline *t;
-    while (!TAILQ_EMPTY(&test->server_output_list)) {
-	t = TAILQ_FIRST(&test->server_output_list);
-	TAILQ_REMOVE(&test->server_output_list, t, textlineentries);
+    while (!TAILQ_EMPTY(&test->output_list)) {
+	t = TAILQ_FIRST(&test->output_list);
+	TAILQ_REMOVE(&test->output_list, t, textlineentries);
 	free(t->line);
 	free(t);
     }
@@ -3764,6 +4070,9 @@ iperf_reset_test(struct iperf_test *test)
     test->remote_congestion_used = NULL;
     test->role = 's';
     test->mode = RECEIVER;
+    test->remote_capability_split_results = 0;
+    test->client_capability_server_params = 0;
+    test->client_capability_client_output = 0;
     test->sender_has_retransmits = 0;
     set_protocol(test, Ptcp);
     test->omit = OMIT;
@@ -3853,9 +4162,9 @@ iperf_reset_test(struct iperf_test *test)
 
     /* Free output line buffers, if any (on the server only) */
     struct iperf_textline *t;
-    while (!TAILQ_EMPTY(&test->server_output_list)) {
-	t = TAILQ_FIRST(&test->server_output_list);
-	TAILQ_REMOVE(&test->server_output_list, t, textlineentries);
+    while (!TAILQ_EMPTY(&test->output_list)) {
+	t = TAILQ_FIRST(&test->output_list);
+	TAILQ_REMOVE(&test->output_list, t, textlineentries);
 	free(t->line);
 	free(t);
     }
@@ -4097,7 +4406,8 @@ iperf_print_intermediate(struct iperf_test *test)
      * 
      * The user can still opt in for all measurement data via the --json-stream-full-output option.
      */
-    discard_json = test->json_stream == 1 && !test->json_stream_full_output && !(test->role == 's' && test->get_server_output);
+    discard_json = test->json_stream == 1 && !test->json_stream_full_output &&
+                   !((test->role == 's' && test->get_server_output) || (test->role == 'c' && iperf_get_test_get_client_output(test)));
 
     if (test->json_output) {
         json_interval = cJSON_CreateObject();
@@ -4270,7 +4580,6 @@ iperf_print_results(struct iperf_test *test)
 {
 
     cJSON *json_summary_streams = NULL;
-
     int lower_mode, upper_mode;
     int current_mode;
 
@@ -4463,7 +4772,7 @@ iperf_print_results(struct iperf_test *test)
                         if (test->json_output)
                             cJSON_AddItemToObject(json_summary_stream, report_sender, iperf_json_printf("socket: %d  start: %f  end: %f  seconds: %f  bytes: %d  bits_per_second: %f  retransmits: %d  reorder:  %d  max_snd_cwnd:  %d  max_snd_wnd:  %d  max_rtt:  %d  min_rtt:  %d  mean_rtt:  %d sender: %b", (int64_t) sp->socket, (double) start_time, (double) sender_time, (double) sender_time, (int64_t) bytes_sent, bandwidth * 8, (int64_t) sp->result->stream_retrans, (int64_t) sp->result->stream_reorder, (int64_t) sp->result->stream_max_snd_cwnd, (int64_t) sp->result->stream_max_snd_wnd, (int64_t) sp->result->stream_max_rtt, (int64_t) sp->result->stream_min_rtt, (int64_t) ((sp->result->stream_count_rtt == 0) ? 0 : sp->result->stream_sum_rtt / sp->result->stream_count_rtt), stream_must_be_sender));
                         else
-                            if (test->role == 's' && !sp->sender) {
+                            if (test->role == 's' && !test->remote_capability_split_results && !sp->sender) {
                                 if (test->verbose)
                                     iperf_printf(test, report_sender_not_available_format, sp->socket);
                             }
@@ -4475,7 +4784,7 @@ iperf_print_results(struct iperf_test *test)
                         if (test->json_output)
                             cJSON_AddItemToObject(json_summary_stream, report_sender, iperf_json_printf("socket: %d  start: %f  end: %f  seconds: %f  bytes: %d  bits_per_second: %f sender: %b", (int64_t) sp->socket, (double) start_time, (double) sender_time, (double) sender_time, (int64_t) bytes_sent, bandwidth * 8,  stream_must_be_sender));
                         else
-                            if (test->role == 's' && !sp->sender) {
+                            if (test->role == 's' && !test->remote_capability_split_results && !sp->sender) {
                                 if (test->verbose)
                                     iperf_printf(test, report_sender_not_available_format, sp->socket);
                             }
@@ -4519,7 +4828,7 @@ iperf_print_results(struct iperf_test *test)
                          * summary statistics to avoid giving meaningless
                          * results.
                          */
-                        if (test->role == 's' && !sp->sender) {
+                        if (test->role == 's' && !test->remote_capability_split_results && !sp->sender) {
                             if (test->verbose)
                                 iperf_printf(test, report_sender_not_available_format, sp->socket);
                         }
@@ -4566,7 +4875,7 @@ iperf_print_results(struct iperf_test *test)
                     if (test->json_output)
                         cJSON_AddItemToObject(json_summary_stream, report_receiver, iperf_json_printf("socket: %d  start: %f  end: %f  seconds: %f  bytes: %d  bits_per_second: %f sender: %b", (int64_t) sp->socket, (double) start_time, (double) receiver_time, (double) end_time, (int64_t) bytes_received, bandwidth * 8, stream_must_be_sender));
                     else
-                        if (test->role == 's' && sp->sender) {
+                        if (test->role == 's' && !test->remote_capability_split_results && sp->sender) {
                             if (test->verbose)
                                 iperf_printf(test, report_receiver_not_available_format, sp->socket);
                         }
@@ -4590,7 +4899,7 @@ iperf_print_results(struct iperf_test *test)
                             lost_percent = 0.0;
                         }
 
-                        if (test->role == 's' && sp->sender) {
+                        if (test->role == 's' && !test->remote_capability_split_results && sp->sender) {
                             if (test->verbose)
                                 iperf_printf(test, report_receiver_not_available_format, sp->socket);
                         }
@@ -4646,7 +4955,7 @@ iperf_print_results(struct iperf_test *test)
                     if (test->json_output)
                         cJSON_AddItemToObject(test->json_end, sum_sent_name, iperf_json_printf("start: %f  end: %f  seconds: %f  bytes: %d  bits_per_second: %f  retransmits: %d sender: %b", (double) start_time, (double) sender_time, (double) sender_time, (int64_t) total_sent, bandwidth * 8, (int64_t) total_retransmits, stream_must_be_sender));
                     else
-                        if (test->role == 's' && !stream_must_be_sender) {
+                        if (test->role == 's' && !test->remote_capability_split_results && !stream_must_be_sender) {
                             if (test->verbose)
                                 iperf_printf(test, report_sender_not_available_summary_format, "SUM");
                         }
@@ -4658,7 +4967,7 @@ iperf_print_results(struct iperf_test *test)
                     if (test->json_output)
                         cJSON_AddItemToObject(test->json_end, sum_sent_name, iperf_json_printf("start: %f  end: %f  seconds: %f  bytes: %d  bits_per_second: %f sender: %b", (double) start_time, (double) sender_time, (double) sender_time, (int64_t) total_sent, bandwidth * 8, stream_must_be_sender));
                     else
-                        if (test->role == 's' && !stream_must_be_sender) {
+                        if (test->role == 's' && !test->remote_capability_split_results && !stream_must_be_sender) {
                             if (test->verbose)
                                 iperf_printf(test, report_sender_not_available_summary_format, "SUM");
                         }
@@ -4678,7 +4987,7 @@ iperf_print_results(struct iperf_test *test)
                 if (test->json_output)
                     cJSON_AddItemToObject(test->json_end, sum_received_name, iperf_json_printf("start: %f  end: %f  seconds: %f  bytes: %d  bits_per_second: %f sender: %b", (double) start_time, (double) receiver_time, (double) receiver_time, (int64_t) total_received, bandwidth * 8, stream_must_be_sender));
                 else
-                    if (test->role == 's' && stream_must_be_sender) {
+                    if (test->role == 's' && !test->remote_capability_split_results && stream_must_be_sender) {
                         if (test->verbose)
                             iperf_printf(test, report_receiver_not_available_summary_format, "SUM");
                     }
@@ -4786,22 +5095,6 @@ iperf_print_results(struct iperf_test *test)
                     }
                 }
             }
-
-            /* Print server output if we're on the client and it was requested/provided */
-            if (test->role == 'c' && iperf_get_test_get_server_output(test) && !test->json_output) {
-                if (test->json_server_output) {
-		    char *str = cJSON_Print(test->json_server_output);
-                    iperf_printf(test, "\nServer JSON output:\n%s\n", str);
-		    cJSON_free(str);
-                    cJSON_Delete(test->json_server_output);
-                    test->json_server_output = NULL;
-                }
-                if (test->server_output_text) {
-                    iperf_printf(test, "\nServer output:\n%s\n", test->server_output_text);
-	            free(test->server_output_text);
-                    test->server_output_text = NULL;
-                }
-            }
         }
     }
 
@@ -4809,6 +5102,55 @@ iperf_print_results(struct iperf_test *test)
     if (test->mode == BIDIRECTIONAL)
         test->sender_has_retransmits = tmp_sender_has_retransmits;
 }
+
+/**************************************************************************/
+
+/**
+ * Print remote output at the end of a test.
+ */
+static void
+iperf_print_remote_output(struct iperf_test *test)
+{
+/* Print remote output if it was requested/provided */
+    if (test->role == 'c' && iperf_get_test_get_server_output(test) && !test->json_output) {
+        if (test->json_remote_output) {
+            char *str = cJSON_Print(test->json_remote_output);
+            iperf_printf(test, "\nServer JSON output:\n%s\n", str);
+            cJSON_free(str);
+            cJSON_Delete(test->json_remote_output);
+            test->json_remote_output = NULL;
+        }
+        if (test->server_output_text) {
+            iperf_printf(test, "\nServer output:\n%s\n", test->server_output_text);
+            free(test->server_output_text);
+            test->server_output_text = NULL;
+        }
+        if (test->server_output_summary_text) {
+            iperf_printf(test, "\nServer output summary:\n%s\n", test->server_output_summary_text);
+            free(test->server_output_summary_text);
+            test->server_output_summary_text = NULL;
+        }
+    } else if (test->role == 's' && iperf_get_test_get_client_output(test) && !test->json_output) {
+        if (test->json_remote_output) {
+            char *str = cJSON_Print(test->json_remote_output);
+            iperf_printf(test, "\nClient JSON output:\n%s\n", str);
+            cJSON_free(str);
+            cJSON_Delete(test->json_remote_output);
+            test->json_remote_output = NULL;
+        }
+        if (test->client_output_text) {
+            iperf_printf(test, "\nClient output:\n%s\n", test->client_output_text);
+            free(test->client_output_text);
+            test->client_output_text = NULL;
+        }
+        if (test->client_output_summary_text) {
+            iperf_printf(test, "\nClient output summary:\n%s\n", test->client_output_summary_text);
+            free(test->client_output_summary_text);
+            test->client_output_summary_text = NULL;
+        }
+    }
+}
+
 
 /**************************************************************************/
 
@@ -4821,17 +5163,37 @@ iperf_print_results(struct iperf_test *test)
 void
 iperf_reporter_callback(struct iperf_test *test)
 {
-    switch (test->state) {
-        case TEST_RUNNING:
-        case STREAM_RUNNING:
-            /* print interval results for each stream */
-            iperf_print_intermediate(test);
-            break;
-        case TEST_END:
-        case DISPLAY_RESULTS:
-            iperf_print_intermediate(test);
-            iperf_print_results(test);
-            break;
+    if (!test->remote_capability_split_results) { // Backward compatibility - if remote side doesn't support split results
+        switch (test->state) {
+            case TEST_RUNNING:
+            case STREAM_RUNNING:
+                /* print interval results for each stream */
+                iperf_print_intermediate(test);
+                break;
+            case TEST_END:
+            case DISPLAY_RESULTS:
+                iperf_print_intermediate(test);
+                iperf_print_results(test);
+                iperf_print_remote_output(test);
+                break;
+        }
+    } else { // Remote side supports split results
+        switch (test->state) {
+            case TEST_RUNNING:
+            case STREAM_RUNNING:
+                /* print interval results for each stream */
+                iperf_print_intermediate(test);
+                break;
+            case TEST_END:
+            case EXCHANGE_RESULTS:
+                 /* print interval results for each stream, then print final results */
+                iperf_print_intermediate(test);
+                iperf_print_results(test);
+                break;
+            case DISPLAY_RESULTS:
+                iperf_print_remote_output(test);
+                break;
+        }
     }
 
 }
@@ -5512,12 +5874,26 @@ iperf_json_finish(struct iperf_test *test)
         if (test->extra_data) {
             cJSON_AddStringToObject(test->json_top, "extra_data", test->extra_data);
         }
-        /* Include server output */
-        if (test->json_server_output) {
-            cJSON_AddItemToObject(test->json_top, "server_output_json", test->json_server_output);
+
+        /* Include remote output */
+        if (test->json_remote_output) {
+            cJSON_AddItemToObject(test->json_top, test->role == 'c' ? "server_output_json" : "client_output_json", test->json_remote_output);
         }
+
+        /* Include server output */
         if (test->server_output_text) {
             cJSON_AddStringToObject(test->json_top, "server_output_text", test->server_output_text);
+        }
+        if (test->server_output_summary_text) {
+            cJSON_AddStringToObject(test->json_top, "server_output_summary_text", test->server_output_summary_text);
+        }
+
+        /* Include client output */
+        if (test->client_output_text) {
+            cJSON_AddStringToObject(test->json_top, "client_output_text", test->client_output_text);
+        }
+        if (test->client_output_summary_text) {
+            cJSON_AddStringToObject(test->json_top, "client_output_summary_text", test->client_output_summary_text);
         }
 
         int print_full_json = 1;
@@ -5528,12 +5904,22 @@ iperf_json_finish(struct iperf_test *test)
             if (error) {
                 JSONStream_Output(test, "error", error);
             }
-            if (test->json_server_output) {
-                JSONStream_Output(test, "server_output_json", test->json_server_output);
+            if (test->json_remote_output) {
+                JSONStream_Output(test, test->role == 'c' ? "server_output_json" : "client_output_json", test->json_remote_output);
             }
             if (test->server_output_text) {
                 JSONStream_Output(test, "server_output_text", cJSON_CreateString(test->server_output_text));
             }
+            if (test->server_output_summary_text) {
+                JSONStream_Output(test, "server_output_summary_text", cJSON_CreateString(test->server_output_summary_text));
+            }
+            if (test->client_output_text) {
+                JSONStream_Output(test, "client_output_text", cJSON_CreateString(test->client_output_text));
+            }
+            if (test->client_output_summary_text) {
+                JSONStream_Output(test, "client_output_summary_text", cJSON_CreateString(test->client_output_summary_text));
+            }
+
             JSONStream_Output(test, "end", test->json_end);
 
             if (!test->json_stream_full_output)
@@ -5572,7 +5958,7 @@ iperf_json_finish(struct iperf_test *test)
         cJSON_Delete(test->json_top);
     }
 
-    test->json_top = test->json_start = test->json_connected = test->json_intervals = test->json_server_output = test->json_end = NULL;
+    test->json_top = test->json_start = test->json_connected = test->json_intervals = test->json_remote_output = test->json_end = NULL;
     return 0;
 }
 
@@ -5703,18 +6089,18 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
     }
 
     /*
-     * There are roughly two use cases here.  If we're the client,
-     * want to print stuff directly to the output stream.
-     * If we're the sender we might need to buffer up output to send
-     * to the client.
+     * There are roughly two use cases here.  If there is no need to send
+     * output to the remote side (--get-server-output or --get-client-output),
+     * then we want to print stuff directly to the output stream.
+     * Otherwise, we want to first buffer up the output.
      *
      * This doesn't make a whole lot of difference except there are
      * some chunks of output on the client (on particular the whole
-     * of the server output with --get-server-output) that could
-     * easily exceed the size of the line buffer, but which don't need
-     * to be buffered up anyway.
+     * output with --json).
      */
-    if (test->role == 'c') {
+    if ((test->role == 'c' && !iperf_get_test_get_client_output(test)) ||
+        (test->role == 's' && !iperf_get_test_get_server_output(test)))
+    {
 	if (ct) {
             r0 = fprintf(test->outfile, "%s", ct);
             if (r0 < 0) {
@@ -5739,8 +6125,7 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
             goto bottom;
         }
         r += r0;
-    }
-    else if (test->role == 's') {
+    } else {
 	if (ct) {
 	    r0 = snprintf(linebuffer, sizeof(linebuffer), "%s", ct);
             if (r0 < 0) {
@@ -5762,12 +6147,18 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
         }
 	fprintf(test->outfile, "%s", linebuffer);
 
-	if (test->role == 's' && iperf_get_test_get_server_output(test)) {
+	if ((test->role == 's' && iperf_get_test_get_server_output(test)) ||
+            (test->role == 'c' && iperf_get_test_get_client_output(test)))
+        {
 	    struct iperf_textline *l = (struct iperf_textline *) malloc(sizeof(struct iperf_textline));
+            if (!l) {
+                perror("iperf_printf: malloc");
+                goto bottom;
+            }
 	    l->line = strdup(linebuffer);
-	    TAILQ_INSERT_TAIL(&(test->server_output_list), l, textlineentries);
+	    TAILQ_INSERT_TAIL(&(test->output_list), l, textlineentries);
 	}
-    }
+  }
 
   bottom:
     if (pthread_mutex_unlock(&(test->print_mutex)) != 0) {

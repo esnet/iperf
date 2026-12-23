@@ -350,6 +350,16 @@ struct iperf_test
     int       use_pkcs1_padding;
 #endif // HAVE_SSL
 
+    /* Common client/server capabilities*/
+    int       remote_capability_split_results; /* whether the remote side supports split results and output summary retrieval */
+
+    /* Client capabilities (for server use) */
+    int       client_capability_server_params; /* whether the client supports getting server's parameters (and capabilities) */
+    int       client_capability_client_output; /* whether the client supports sending client output to the server */
+
+    /* Server capabilities (for client use) */
+    // For Future Use
+
     /* boolean variables for Options */
     int       daemon;                           /* -D option */
     int       one_off;                          /* -1 option */
@@ -366,6 +376,7 @@ struct iperf_test
     int       debug;				/* -d option - enable debug */
     enum      debug_level debug_level;          /* -d option option - level of debug messages to show */
     int	      get_server_output;		/* --get-server-output */
+    int	      get_client_output;		/* --get-client-output */
     int	      udp_counters_64bit;		/* --use-64-bit-udp-counters */
     int       forceflush; /* --forceflush - flushing output at every interval */
     int	      multisend;
@@ -373,6 +384,8 @@ struct iperf_test
     int       timestamps;			/* --timestamps */
     char     *timestamp_format;
     int       mptcp;				/* -m, --mptcp */
+    int       get_server_full_version;          /* --get-server-full-version */
+    int       allow_server_full_version;        /* --allow-server-full-version */
 
     char     *json_output_string; /* rendered JSON output if json_output is set */
     /* Select related parameters */
@@ -435,10 +448,14 @@ struct iperf_test
 
     /* Server output (use on client side only) */
     char *server_output_text;
-    cJSON *json_server_output;
+    char *server_output_summary_text;
+    cJSON *json_remote_output;
+    /* Client output (use on client side only) */
+    char *client_output_text;
+    char *client_output_summary_text;
 
-    /* Server output (use on server side only) */
-    TAILQ_HEAD(iperf_textlisthead, iperf_textline) server_output_list;
+    /* Server/Client output */
+    TAILQ_HEAD(iperf_textlisthead, iperf_textline) output_list;
 
 };
 

@@ -107,6 +107,9 @@ typedef atomic_uint_fast64_t atomic_iperf_size_t;
 #define OPT_JSON_STREAM_FULL_OUTPUT 33
 #define OPT_SERVER_MAX_DURATION 34
 #define OPT_GSRO 35
+#define OPT_GET_SERVER_FULL_VERSION 36
+#define OPT_ALLOW_SERVER_FULL_VERSION 37
+#define OPT_GET_CLIENT_OUTPUT 38
 
 /* states */
 #define TEST_START 1
@@ -125,6 +128,7 @@ typedef atomic_uint_fast64_t atomic_iperf_size_t;
 #define DISPLAY_RESULTS 14
 #define IPERF_START 15
 #define IPERF_DONE 16
+#define SERVER_PARAM_EXCHANGE 17
 #define ACCESS_DENIED (-1)
 #define SERVER_ERROR (-2)
 
@@ -161,6 +165,7 @@ int	iperf_get_test_json_stream( struct iperf_test* ipt );
 int	iperf_get_test_json_stream_full_output( struct iperf_test* ipt );
 int	iperf_get_test_zerocopy( struct iperf_test* ipt );
 int	iperf_get_test_get_server_output( struct iperf_test* ipt );
+int	iperf_get_test_get_client_output( struct iperf_test* ipt );
 char	iperf_get_test_unit_format(struct iperf_test *ipt);
 char*	iperf_get_test_bind_address ( struct iperf_test* ipt );
 char*   iperf_get_test_bind_dev(struct iperf_test *ipt);
@@ -209,6 +214,7 @@ void    iperf_set_test_json_callback(struct iperf_test *ipt, void (*callback)(st
 int	iperf_has_zerocopy( void );
 void	iperf_set_test_zerocopy( struct iperf_test* ipt, int zerocopy );
 void	iperf_set_test_get_server_output( struct iperf_test* ipt, int get_server_output );
+void	iperf_set_test_get_client_output( struct iperf_test* ipt, int get_client_output );
 void	iperf_set_test_unit_format(struct iperf_test *ipt, char unit_format);
 void	iperf_set_test_bind_address( struct iperf_test* ipt, const char *bind_address );
 void    iperf_set_test_bind_dev(struct iperf_test *ipt, const char *bnd_dev);
@@ -246,6 +252,12 @@ void	iperf_set_test_connect_timeout(struct iperf_test *ipt, int ct);
  */
 int      iperf_exchange_parameters(struct iperf_test * test);
 
+/**
+ * send/get_server_params - Send (server) and receive (client) Server parameters
+ *
+ */
+int      iperf_send_server_params(struct iperf_test * test);
+int      iperf_get_server_params(struct iperf_test * test);
 /**
  * add_to_interval_list -- adds new interval to the interval_list
  *
@@ -341,6 +353,7 @@ long get_reorder(struct iperf_interval_results *irp);
 void print_tcpinfo(struct iperf_test *test);
 
 int iperf_set_send_state(struct iperf_test *test, signed char state);
+int iperf_send_state(struct iperf_test *test, signed char state);
 void iperf_check_throttle(struct iperf_stream *sp, struct iperf_time *nowP);
 int iperf_send_mt(struct iperf_stream *) /* __attribute__((hot)) */;
 int iperf_recv_mt(struct iperf_stream *);
@@ -508,6 +521,7 @@ enum {
     IESETCNTLKACOUNT = 158,    // Unable to set/get socket keepalive TCP number of retries (TCP_KEEPCNT) option
     IEPTHREADSIGMASK=159,      // Unable to initialize sub thread signal mask (check perror)
     IESERVERTESTDURATIONEXPIRED = 160, // Server test duration expired
+    IENOSERVERFULLVERSION=161, // The server does not support sending full version information
     /* Stream errors */
     IECREATESTREAM = 200,   // Unable to create a new stream (check herror/perror)
     IEINITSTREAM = 201,     // Unable to initialize stream (check herror/perror)

@@ -102,6 +102,15 @@ save_tcpinfo(struct iperf_stream *sp, struct iperf_interval_results *irp)
 	defined(TCP_INFO)
     socklen_t tcp_info_length = sizeof(struct tcp_info);
 
+    /*
+     * getsockopt() writes nothing at all when it fails, and a kernel
+     * older than the headers this was built against fills in only its
+     * own, shorter struct tcp_info and reports that shorter length
+     * back in tcp_info_length.  Clear the whole thing first so the
+     * fields beyond what the kernel wrote do not come from whatever
+     * the caller's storage happened to hold.
+     */
+    memset(&irp->tcpInfo, 0, sizeof(irp->tcpInfo));
     if (getsockopt(sp->socket, IPPROTO_TCP, TCP_INFO, (void *)&irp->tcpInfo, &tcp_info_length) < 0)
 	iperf_err(sp->test, "getsockopt - %s", strerror(errno));
 
@@ -115,6 +124,7 @@ save_tcpinfo(struct iperf_stream *sp, struct iperf_interval_results *irp)
     struct tcp_connection_info conn_info;
     socklen_t tcp_info_length = sizeof(conn_info );
 
+    memset(&irp->tcpConnInfo, 0, sizeof(irp->tcpConnInfo));
     if (getsockopt(sp->socket, IPPROTO_TCP, TCP_CONNECTION_INFO, (void *)&irp->tcpConnInfo, &tcp_info_length) < 0) 
     	iperf_err(sp->test, "getsockopt - %s", strerror(errno));
 

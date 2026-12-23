@@ -67,7 +67,7 @@ main(int argc, char **argv)
      */
 #ifndef HAVE_STDATOMIC_H
 #ifdef __GNUC__
-    if (! __atomic_always_lock_free (sizeof (u_int64_t), 0)) {
+    if (! __atomic_always_lock_free (sizeof (uint64_t), 0)) {
 #endif // __GNUC__
         fprintf(stderr, "Warning: Cannot guarantee lock-free operation with 64-bit data types\n");
 #ifdef __GNUC__

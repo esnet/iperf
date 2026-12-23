@@ -855,35 +855,40 @@ iperf_run_client(struct iperf_test * test)
 	}
     }
 
-    /* Cancel outstanding receiver threads */
+    /*
+     * Cancel any worker thread that is still running before returning,
+     * because the caller frees every stream (unmapping sp->buffer and
+     * freeing sp) as soon as this function returns.  Senders are normally
+     * stopped above once an ending criterion is met, but when the server
+     * drives the client to IPERF_DONE while it is still in TEST_RUNNING
+     * that block never runs, so a sender thread can still be alive here.
+     */
     SLIST_FOREACH(sp, &test->streams, streams) {
-        if (!sp->sender) {
-            int rc;
-            sp->done = 1;
-            if (sp->thread_created == 1) {
-                rc = pthread_cancel(sp->thr);
-                if (!IPERF_THREAD_GONE(rc)) {
-                    i_errno = IEPTHREADCANCEL;
-                    errno = rc;
-                    iperf_err(test, "receiver cancel in pthread_cancel - %s", iperf_strerror(i_errno));
-                    goto cleanup_and_fail;
-                }
-                rc = pthread_join(sp->thr, NULL);
-                if (!IPERF_THREAD_GONE(rc)) {
-                    i_errno = IEPTHREADJOIN;
-                    errno = rc;
-                    iperf_err(test, "receiver cancel in pthread_join - %s", iperf_strerror(i_errno));
-                    goto cleanup_and_fail;
-                }
-                if (test->debug_level >= DEBUG_LEVEL_INFO) {
-                    iperf_printf(test, "Thread FD %d stopped\n", sp->socket);
-                }
-                sp->thread_created = 0;
+        int rc;
+        sp->done = 1;
+        if (sp->thread_created == 1) {
+            rc = pthread_cancel(sp->thr);
+            if (!IPERF_THREAD_GONE(rc)) {
+                i_errno = IEPTHREADCANCEL;
+                errno = rc;
+                iperf_err(test, "worker cancel in pthread_cancel - %s", iperf_strerror(i_errno));
+                goto cleanup_and_fail;
             }
+            rc = pthread_join(sp->thr, NULL);
+            if (!IPERF_THREAD_GONE(rc)) {
+                i_errno = IEPTHREADJOIN;
+                errno = rc;
+                iperf_err(test, "worker cancel in pthread_join - %s", iperf_strerror(i_errno));
+                goto cleanup_and_fail;
+            }
+            if (test->debug_level >= DEBUG_LEVEL_INFO) {
+                iperf_printf(test, "Thread FD %d stopped\n", sp->socket);
+            }
+            sp->thread_created = 0;
         }
     }
     if (test->debug_level >= DEBUG_LEVEL_INFO) {
-        iperf_printf(test, "Receiver threads stopped\n");
+        iperf_printf(test, "Worker threads stopped\n");
     }
 
     if (test->json_output) {

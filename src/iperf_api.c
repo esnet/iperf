@@ -999,8 +999,15 @@ iperf_on_connect(struct iperf_test *test)
 	}
     } else {
         len = sizeof(sa);
-        getpeername(test->ctrl_sck, (struct sockaddr *) &sa, &len);
-        if (getsockdomain(test->ctrl_sck) == AF_INET) {
+        if (getpeername(test->ctrl_sck, (struct sockaddr *) &sa, &len) < 0) {
+            /*
+             * No peer address to report: the control connection can
+             * already be reset by the time we get here, and
+             * getpeername() leaves sa untouched when it fails.
+             */
+            snprintf(ipr, sizeof(ipr), "unknown");
+            port = 0;
+        } else if (getsockdomain(test->ctrl_sck) == AF_INET) {
 	    sa_inP = (struct sockaddr_in *) &sa;
             inet_ntop(AF_INET, &sa_inP->sin_addr, ipr, sizeof(ipr));
 	    port = ntohs(sa_inP->sin_port);

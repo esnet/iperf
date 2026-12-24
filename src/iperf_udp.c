@@ -66,7 +66,7 @@ iperf_udp_recv(struct iperf_stream *sp)
     int       r;
     int       size = sp->settings->blksize;
     int       first_packet = 0;
-    double    transit = 0, d = 0;
+    double    transit = 0, d = 0, jitter = 0;
     struct iperf_time sent_time, arrival_time, temp_time;
     struct iperf_test *test = sp->test;
     int sock_opt = 0;
@@ -231,7 +231,15 @@ iperf_udp_recv(struct iperf_stream *sp)
 	    if (d < 0)
 		d = -d;
 	    sp->prev_transit = transit;
-	    sp->jitter += (d - sp->jitter) / 16.0;
+	    /*
+	     * A plain "+=" on an atomic double may need libatomic and libm.
+	     * The compare-exchange loop also keeps a concurrent reset to zero
+	     * (after --omit) from being overwritten with the old value.
+	     */
+	    jitter = sp->jitter;
+	    while (!atomic_compare_exchange_weak(&sp->jitter, &jitter,
+						 jitter + (d - jitter) / 16.0))
+		;
 	    first_packet = 0;
 
 	    dgram_buf += dgram_sz;

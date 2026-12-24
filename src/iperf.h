@@ -69,9 +69,13 @@
  */
 #ifdef HAVE_STDATOMIC_H
 #include <stdatomic.h>
+typedef _Atomic double atomic_iperf_double_t;
 #else
 #warning "No <stdatomic.h> available."
 typedef uint64_t atomic_uint_fast64_t;
+typedef int64_t atomic_int_fast64_t;
+typedef double atomic_iperf_double_t;
+#define atomic_compare_exchange_weak(obj, expected, desired) (*(obj) = (desired), 1)
 #endif // HAVE_STDATOMIC_H
 
 #if !defined(__IPERF_API_H)
@@ -235,15 +239,15 @@ struct iperf_stream
      * for udp measurements - This can be a structure outside stream, and
      * stream can have a pointer to this
      */
-    int64_t   packet_count;
+    atomic_int_fast64_t packet_count;
     int64_t   peer_packet_count;
     int64_t   peer_omitted_packet_count;
     int64_t   omitted_packet_count;
-    double    jitter;
+    atomic_iperf_double_t jitter;
     double    prev_transit;
-    int64_t   outoforder_packets;
+    atomic_int_fast64_t outoforder_packets;
     int64_t   omitted_outoforder_packets;
-    int64_t   cnt_error;
+    atomic_int_fast64_t cnt_error;
     int64_t   omitted_cnt_error;
     uint64_t  target;
 

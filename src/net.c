@@ -49,10 +49,13 @@
 #ifdef __FreeBSD__
 #include <sys/uio.h>
 #else
-#if defined(__APPLE__) && defined(__MACH__)	/* OS X */
+#if defined(__APPLE__) && defined(__MACH__) /* OS X */
 #include <AvailabilityMacros.h>
 #if defined(MAC_OS_X_VERSION_10_6)
 #include <sys/uio.h>
+#endif
+#ifndef IPV6_BOUND_IF
+#define IPV6_BOUND_IF 125
 #endif
 #endif
 #endif

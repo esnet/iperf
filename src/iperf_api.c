@@ -2384,6 +2384,8 @@ iperf_exchange_parameters(struct iperf_test *test)
 
 #if defined(HAVE_SSL)
         if (test_is_authorized(test) < 0){
+            i_errno = IEAUTHTEST;
+            errno = 0; // Not a system error: do not send an unrelated errno to the client
             return -1;
         }
 #endif //HAVE_SSL

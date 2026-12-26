@@ -35,6 +35,8 @@ libiperf_la_SOURCES     = \
                         iperf_time.h \
                         iperf_pthread.c \
                         iperf_pthread.h \
+                        iperf_search.c \
+                        iperf_search.h \
 			dscp.c \
                         net.c \
                         net.h \

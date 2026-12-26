@@ -356,6 +356,16 @@ struct iperf_test
     int       no_delay;                         /* -N option */
     int       reverse;                          /* -R option */
     int       bidirectional;                    /* --bidirectional */
+     /* --max-loss 값 (단위: %).
+     * 소수점(예: 0.5%)도 받을 수 있게 double로 둔다.
+     * 음수(-1)는 "옵션을 안 썼다"는 뜻으로 사용한다. */
+    double    max_loss;                         /* --max-loss, percent; negative = off */
+    /*
+     *   search      : --search를 쓰면 1 (탐색 모드), 아니면 0
+     *   max_bitrate : 탐색할 최대 속도 (bit/s). 0 = 옵션 안 씀. -b의 rate와 같은 type
+     */
+    int       search;                           /* --search */
+    iperf_size_t max_bitrate;                   /* --max-bitrate, bits/sec; 0 = off */
     int	      verbose;                          /* -V option - verbose mode */
     int	      json_output;                      /* -J option - JSON output */
     int	      json_stream;                      /* --json-stream */
@@ -451,6 +461,14 @@ struct iperf_test
 #define UDP_RATE (1024 * 1024) /* 1 Mbps */
 #define OMIT 0 /* seconds */
 #define DURATION 10 /* seconds */
+/*
+ *   --search에서 -t를 안 줬을 때 시험 1회 길이 (초)
+ *   1초: 루프백에서 큐 흡수로 오판정.
+ *   2초: 실제 네트워크에서 받는 쪽 측정 구간이 약 0.08초 길어 수신률이 4% 낮게 나오고
+ *        (수신률 검사 여유 1%), 2초에 합격한 속도가 10초 시험에서 불합격.
+ *   5초: 수신/송신 비율 0.998, 탐색 결과가 10초 시험에서도 합격
+ */
+#define SEARCH_DURATION 5
 
 #define SEC_TO_NS 1000000000LL	/* too big for enum/const on some platforms */
 #define MAX_RESULT_STRING 4096

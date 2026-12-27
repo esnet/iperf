@@ -95,7 +95,12 @@ iperf_udp_recv(struct iperf_stream *sp)
 	/* GRO disabled or unavailable - use normal UDP receive and single packet size */
 	r = Nrecv_no_select(sp->socket, sp->buffer, size, Pudp, sock_opt);
 	dgram_sz = sp->settings->blksize;
-	buf_sz = r;
+	/*
+	 * With MSG_TRUNC the return value is the length of the whole datagram,
+	 * which can be more than the `size` bytes that were copied into the
+	 * buffer, so only those bytes are available to the header parsing below.
+	 */
+	buf_sz = (r > size) ? size : r;
     }
 
     /*

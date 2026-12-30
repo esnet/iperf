@@ -623,7 +623,7 @@ iperf_run_client(struct iperf_test * test)
     struct iperf_time last_receive_time;
     struct iperf_time diff_time;
     struct timeval used_timeout;
-    iperf_size_t last_receive_blocks;
+    iperf_size_t last_receive_bytes;
     int64_t t_usecs;
     int64_t timeout_us;
     int64_t rcv_timeout_us;
@@ -669,7 +669,7 @@ iperf_run_client(struct iperf_test * test)
         rcv_timeout_us = 0;
 
     iperf_time_now(&last_receive_time); // Initialize last time something was received
-    last_receive_blocks = 0;
+    last_receive_bytes = 0;
 
     startup = 1;
     while (test->state != IPERF_DONE) {
@@ -723,8 +723,8 @@ iperf_run_client(struct iperf_test * test)
             if (iperf_time_diff(&now, &last_receive_time, &diff_time) == 0) {
                 t_usecs = iperf_time_in_usecs(&diff_time);
                 if (t_usecs > rcv_timeout_us) {
-                    /* Idle timeout if no new blocks received */
-                    if (test->blocks_received == last_receive_blocks) {
+                    /* Idle timeout if no new data received */
+                    if (test->bytes_received == last_receive_bytes) {
                         i_errno = IENOMSG;
                         goto cleanup_and_fail;
                     }
@@ -734,8 +734,8 @@ iperf_run_client(struct iperf_test * test)
         }
 
         /* See if the test is making progress */
-        if (test->blocks_received > last_receive_blocks) {
-            last_receive_blocks = test->blocks_received;
+        if (test->bytes_received > last_receive_bytes) {
+            last_receive_bytes = test->bytes_received;
             last_receive_time = now;
         }
 

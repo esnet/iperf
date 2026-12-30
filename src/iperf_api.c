@@ -2282,7 +2282,8 @@ iperf_recv_mt(struct iperf_stream *sp)
              */
             if (r > 0) {
 	        test->bytes_received += r;
-	        ++test->blocks_received;
+	        if (!sp->pending_size)
+	            ++test->blocks_received;
             }
 
     return 0;

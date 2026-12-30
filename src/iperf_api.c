@@ -5402,10 +5402,14 @@ iperf_create_pidfile(struct iperf_test *test)
 	/* See if the file already exists and we can read it. */
 	fd = open(test->pidfile, O_RDONLY, 0);
 	if (fd >= 0) {
-	    if (read(fd, buf, sizeof(buf) - 1) >= 0) {
+	    ssize_t nread;
+
+	    nread = read(fd, buf, sizeof(buf) - 1);
+	    if (nread > 0) {
 
 		/* We read some bytes, see if they correspond to a valid PID */
 		pid_t pid;
+		buf[nread] = '\0';
 		pid = atoi(buf);
 		if (pid > 0) {
 

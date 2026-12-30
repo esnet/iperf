@@ -65,11 +65,22 @@ iperf_tcp_recv(struct iperf_stream *sp)
     sock_opt = 0;
 #endif /* HAVE_MSG_TRUNC */
 
-    r = Nrecv_no_select(sp->socket, sp->buffer, sp->settings->blksize, Ptcp, sock_opt);
+    if (!sp->pending_size)
+	      sp->pending_size = sp->settings->blksize;
 
+    /*
+     * Take whatever has arrived rather than waiting for a whole block: on a
+     * slow path that can take longer than a reporting interval, and the last
+     * block of a test may never be filled.
+     */
+    r = recv(sp->socket, sp->buffer, sp->pending_size, sock_opt);
+    if (r < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0;
+        return NET_HARDERROR;
+    }
 
-    if (r < 0)
-        return r;
+    sp->pending_size -= r;
 
     /* Only count bytes received while we're in the correct state. */
     if (sp->test->state == TEST_RUNNING) {

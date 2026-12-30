@@ -578,7 +578,7 @@ iperf_run_server(struct iperf_test *test)
     struct iperf_time diff_time;
     struct timeval* timeout;
     struct timeval used_timeout;
-    iperf_size_t last_receive_blocks;
+    iperf_size_t last_receive_bytes;
     int flag;
     int64_t t_usecs;
     int64_t timeout_us;
@@ -621,7 +621,7 @@ iperf_run_server(struct iperf_test *test)
     }
 
     iperf_time_now(&last_receive_time); // Initialize last time something was received
-    last_receive_blocks = 0;
+    last_receive_bytes = 0;
 
     iperf_set_test_state(test, IPERF_START);
     send_streams_accepted = 0;
@@ -728,8 +728,8 @@ iperf_run_server(struct iperf_test *test)
                  * progress (sender hasn't died/crashed).
                  */
                 else if (test->mode != SENDER && t_usecs > rcv_timeout_us) {
-                    /* Idle timeout if no new blocks received */
-                    if (test->blocks_received == last_receive_blocks) {
+                    /* Idle timeout if no new data received */
+                    if (test->bytes_received == last_receive_bytes) {
                         test->server_forced_no_msg_restarts_count += 1;
                         i_errno = IENOMSG;
                         if (iperf_get_verbose(test))
@@ -743,8 +743,8 @@ iperf_run_server(struct iperf_test *test)
         }
 
         /* See if the test is making progress */
-        if (test->blocks_received > last_receive_blocks) {
-            last_receive_blocks = test->blocks_received;
+        if (test->bytes_received > last_receive_bytes) {
+            last_receive_bytes = test->bytes_received;
             last_receive_time = now;
         }
 
@@ -987,7 +987,7 @@ iperf_run_server(struct iperf_test *test)
                     };
 
                     /* Reset receive-progress baseline after workers are ready */
-                    last_receive_blocks = test->blocks_received;
+                    last_receive_bytes = test->bytes_received;
                     iperf_time_now(&last_receive_time);
                 }
             }

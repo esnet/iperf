@@ -32,6 +32,8 @@
 #include "iperf.h"
 #include "units.h"
 
+extern int i_errno;
+
 int
 main(int argc, char **argv)
 {
@@ -70,6 +72,23 @@ main(int argc, char **argv)
     d = 3.0 * 1024 * 1024 * 1024 * 1024;
     llu = (iperf_size_t) d;
     assert(llu == unit_atoi("3t"));
+
+    assert(1000.0 == unit_atof_rate("1K"));
+    assert(1000.0 * 1000.0 == unit_atof_rate("1M"));
+    assert(0.0 == unit_atof_rate("0"));
+
+    /* Out-of-range rates must be rejected, not wrapped to 0
+     * (unlimited) or to a huge positive value. */
+    i_errno = 0;
+    assert(0.0 == unit_atof_rate("18446744073709551616"));
+    assert(i_errno != 0);
+    i_errno = 0;
+    assert(0.0 == unit_atof_rate("20000000T"));
+    assert(i_errno != 0);
+    i_errno = 0;
+    assert(0.0 == unit_atof_rate("-1K"));
+    assert(i_errno != 0);
+    i_errno = 0;
 
     unit_snprintf(s, 11, 1024.0, 'A');
     assert(strncmp(s, "1.00 KByte", 11) == 0);

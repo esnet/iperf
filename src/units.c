@@ -169,6 +169,21 @@ extern    "C"
 	    errarg = s;
 	    break;
 	}
+
+	/*
+	 * The result is stored by callers in an unsigned 64-bit rate
+	 * field, where 0 means "no limit".  Reject anything that does
+	 * not fit instead of letting the conversion wrap: a rate of
+	 * 2^64 or more becomes 0 (unlimited) with some compilers, and
+	 * a negative rate becomes a huge positive one.  The bound is
+	 * written as 2^64 because (double) UINT64_MAX rounds up to
+	 * exactly that value.  The !(n >= 0.0) form also rejects NaN.
+	 */
+	if (!(n >= 0.0) || n >= 18446744073709551616.0) {
+	    i_errno = IEUNITVAL;
+	    errarg = s;
+	    return 0;
+	}
 	          return n;
     }				/* end unit_atof_rate */
 

@@ -5246,48 +5246,43 @@ static int
 diskfile_send(struct iperf_stream *sp)
 {
     int r;
-    int buffer_left = sp->diskfile_left; // represents total data in buffer to be sent out
-    static int rtot;
+    int buffer_left = sp->diskfile_left; // bytes of file data in sp->buffer not yet sent
 
-    /* if needed, read enough data from the disk to fill up the buffer */
+    /*
+     * If needed, read enough data from the disk to fill up the buffer.
+     * Any unsent bytes from a previous partial send are at the front of
+     * the buffer, so append after them rather than overwriting them.
+     */
     if (sp->diskfile_left < sp->test->settings->blksize && !sp->test->done) {
-    	r = read(sp->diskfile_fd, sp->buffer, sp->test->settings->blksize -
-    		 sp->diskfile_left);
-        buffer_left += r;
-    	rtot += r;
-    	if (sp->test->debug) {
-    	    printf("read %d bytes from file, %d total\n", r, rtot);
-    	}
-
-        // If the buffer doesn't contain a full buffer at this point,
-        // adjust the size of the data to send.
-        if (buffer_left != sp->test->settings->blksize) {
-            if (sp->test->debug)
-                printf("possible eof\n");
-            // setting data size to be sent,
-            // which is less than full block/buffer size
-            // (to be used by iperf_tcp_send, etc.)
-            sp->pending_size = buffer_left;
+    	r = read(sp->diskfile_fd, sp->buffer + sp->diskfile_left,
+    		 sp->test->settings->blksize - sp->diskfile_left);
+        if (r < 0) {
+            i_errno = IEFILE;
+            return -1;
         }
-
-        // If there's no work left, we're done.
-        if (buffer_left == 0) {
-    	    sp->test->done = 1;
-    	    if (sp->test->debug)
-    		  printf("done\n");
+        buffer_left += r;
+    	if (sp->test->debug) {
+    	    printf("read %d bytes from file, %d bytes in buffer\n", r, buffer_left);
     	}
     }
 
     // If there's no data left in the file or in the buffer, we're done.
-    // No more data available to be sent.
-    // Return without sending data to the network
-    if( sp->test->done || buffer_left == 0 ){
-        if (sp->test->debug)
-              printf("already done\n");
+    if (buffer_left == 0) {
         sp->test->done = 1;
+        if (sp->test->debug)
+              printf("done\n");
         return 0;
     }
+    if (sp->test->done)
+        return 0;
 
+    /*
+     * Send exactly the bytes currently in the buffer.  Record them in
+     * diskfile_left before sending so that a failed or partial send
+     * leaves the unsent bytes accounted for on the next pass.
+     */
+    sp->diskfile_left = buffer_left;
+    sp->pending_size = buffer_left;
     r = sp->snd2(sp);
     if (r < 0) {
 	return r;
@@ -5296,15 +5291,15 @@ diskfile_send(struct iperf_stream *sp)
      * Compute how much data is in the buffer but didn't get sent.
      * If there are bytes that got left behind, slide them to the
      * front of the buffer so they can hopefully go out on the next
-     * pass.
+     * pass.  The unsent bytes start r bytes into the buffer, which
+     * is not necessarily blksize - diskfile_left when the final
+     * block of the file is smaller than blksize.
      */
     sp->diskfile_left = buffer_left - r;
-    if (sp->diskfile_left && sp->diskfile_left < sp->test->settings->blksize) {
-	memcpy(sp->buffer,
-	       sp->buffer + (sp->test->settings->blksize - sp->diskfile_left),
-	       sp->diskfile_left);
+    if (sp->diskfile_left > 0) {
+	memmove(sp->buffer, sp->buffer + r, sp->diskfile_left);
 	if (sp->test->debug)
-	    printf("Shifting %d bytes by %d\n", sp->diskfile_left, (sp->test->settings->blksize - sp->diskfile_left));
+	    printf("Shifting %d unsent bytes to front of buffer\n", sp->diskfile_left);
     }
     return r;
 }

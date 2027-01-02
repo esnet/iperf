@@ -97,7 +97,16 @@ iperf_tcp_send(struct iperf_stream *sp)
     if (!sp->pending_size)
 	      sp->pending_size = sp->settings->blksize;
 
-    if (sp->test->zerocopy)
+    /*
+     * The sendfile() path reads from sp->buffer_fd, the temporary file
+     * backing the stream buffer.  When a disk file is being transferred
+     * (-F), diskfile_send() has instead placed the file contents in
+     * sp->buffer, so sending from buffer_fd would transmit the random
+     * buffer contents rather than the file.  Fall back to write() for
+     * disk file transfers, including when the peer requested zerocopy
+     * in the parameter exchange for a reverse-mode test.
+     */
+    if (sp->test->zerocopy && sp->test->diskfile_name == NULL)
 	      r = Nsendfile(sp->buffer_fd, sp->socket, sp->buffer, sp->pending_size);
     else
 	      r = Nwrite(sp->socket, sp->buffer, sp->pending_size, Ptcp);

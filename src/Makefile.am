@@ -99,7 +99,10 @@ TESTS                   = \
                         t_units \
                         t_uuid  \
                         t_api \
-			t_auth
+			t_auth \
+			diskfile_zerocopy_test.sh
+
+EXTRA_DIST              = diskfile_zerocopy_test.sh
 
 dist_man_MANS          = iperf3.1 libiperf.3
 
